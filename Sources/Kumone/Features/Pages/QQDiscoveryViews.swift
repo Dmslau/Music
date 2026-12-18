@@ -414,6 +414,10 @@ struct QQExploreView: View {
 
 struct QQAlbumDetailView: View {
     let album: QQMusicAuth.AlbumSummary
+
+    init(album: QQMusicAuth.AlbumSummary) {
+        self.album = album
+    }
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     private let player = PlayerService.shared
     @State private var detail: QQMusicAuth.AlbumDetail?

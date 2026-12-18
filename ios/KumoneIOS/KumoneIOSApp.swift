@@ -10,6 +10,8 @@ struct KumoneIOSApp: App {
         // iOS 这边之前漏了这一步：导入的歌词字体只在 macOS 入口注册过，
         // 冷启动后字体没登记回进程，歌词就静默回落成系统字体。
         LyricFont.registerSelection()
+        // 已订阅的 GitHub 音源仓库每天最多自动更新一次。
+        checkCustomSourcesUpdateOnLaunch()
     }
     var body: some Scene {
         WindowGroup {

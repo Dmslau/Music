@@ -1,0 +1,76 @@
+name: iOS Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_NAME: Kumone
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # build number = commit count
+
+      - name: Derive version
+        run: |
+          VERSION="$(awk -F'[[:space:]]*=[[:space:]]*' '$1 == "MARKETING_VERSION" { print $2; exit }' ios/Config/Shared.xcconfig)"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$(git rev-list --count HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build unsigned iOS IPA
+        run: |
+          mkdir -p dist
+          xcodebuild -workspace ios/Antunes.xcworkspace -scheme Antunes \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            build
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/Antunes.app"
+          test -d "$APP"
+          mkdir -p "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/$APP_NAME-iOS-$VERSION.ipa" Payload)
+          ls -la dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-dist
+          path: dist/${{ env.APP_NAME }}-iOS-${{ env.VERSION }}.ipa
+          if-no-files-found: error
+
+      - name: Publish rolling latest release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          IPA="dist/$APP_NAME-iOS-$VERSION.ipa"
+          NOTES="$RUNNER_TEMP/notes.md"
+          {
+            echo "自动构建 · $(git rev-parse --short HEAD)"
+            echo
+            echo "- 版本：$VERSION ($BUILD_NUMBER)"
+            echo "- 提交：$(git log -1 --pretty=%s)"
+            echo
+            echo "未签名 IPA，请使用 AltStore / SideStore / Sideloadly 自签安装。"
+          } > "$NOTES"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release edit latest --latest --title "$APP_NAME latest (main)" --notes-file "$NOTES"
+          else
+            gh release create latest --latest --target "$GITHUB_SHA" --title "$APP_NAME latest (main)" --notes-file "$NOTES"
+          fi
+          gh release upload latest "$IPA" --clobber

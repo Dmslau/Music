@@ -139,6 +139,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Self.shared = self
+        // 已订阅的 GitHub 音源仓库每天最多自动更新一次。
+        Task { @MainActor in CustomSourceStore.shared.checkAndUpdateOnLaunch() }
         // Drive NSApp.appearance from the setting so the NATIVE window chrome
         // (both main and Settings window titlebars/forms) tracks it. SwiftUI's
         // `.preferredColorScheme` alone doesn't reliably revert the native

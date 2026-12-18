@@ -287,7 +287,7 @@ struct SettingsView: View {
             || matchesSoundEffectsRow || matchesSleepTimerRow || matchesAutoMixRow || matchesAutoResumeRow || matchesConcurrentPlaybackRow
     }
 
-    private var matchesCustomSourcesSection: Bool { matchesSearch("自定义音源", "音源", "脚本", "导入") }
+    private var matchesCustomSourcesSection: Bool { matchesSearch("自定义音源", "音源", "脚本", "导入", "GitHub", "仓库", "令牌", "订阅") }
     private var matchesHomeTabsGroup: Bool { matchesSearch("底栏管理", "底栏风格", "仅板块底栏", "歌词底栏", "竖式底栏", "长按切换账号", "底栏歌词", "Safari底栏", "Safari", "原生底栏", "底栏图标粗细", "主页板块", "推荐", "精选", "探索", "漫游", "搜索", "我的", "底栏", "板块管理") }
     private var matchesLibraryRowsGroup: Bool { matchesSearch("我的音乐板块", "我喜欢的音乐", "每日推荐", "最近播放", "我的收藏", "我的下载", "音乐云盘", "听歌排行", "板块管理") }
     private var matchesLibraryPlaylistsGroup: Bool { matchesSearch("主页歌单展示", "展示创建的歌单", "展示收藏的歌单", "我喜欢的音乐显示在创建的歌单", "展示其他已登录账号的歌单", "板块管理") }
@@ -839,6 +839,7 @@ struct SettingsView: View {
             }
             if matchesCustomSourcesSection {
             CustomSourcesSection(presentation: customSourcesPresentation)
+            GitHubRepoSubscriptionSection(presentation: customSourcesPresentation)
             }
             #if os(iOS)
             if matchesSectionManagement {
@@ -1739,5 +1740,165 @@ private struct PlaybackSourcesInfoSheet: View {
         #else
         .frame(width: 520, height: 640)
         #endif
+    }
+}
+
+/// 已订阅的 GitHub 音源仓库：更新时把每个仓库里全部 `.js` 文件作为音源导入。
+private struct GitHubRepoSubscriptionSection: View {
+    @ObservedObject private var store = CustomSourceStore.shared
+    @ObservedObject var presentation: CustomSourcesPresentation
+    @State private var isUpdating = false
+    @State private var isEditingToken = false
+    @State private var tokenDraft = ""
+
+    var body: some View {
+        Section {
+            ForEach(store.subscribedGitHubRepoURLs, id: \.self) { address in
+                row(address)
+            }
+            .onDelete { offsets in
+                offsets.map { store.subscribedGitHubRepoURLs[$0] }.forEach { store.toggleRepoSubscription($0) }
+            }
+
+            Button {
+                presentation.repoLink = ""
+                presentation.showsRepoPrompt = true
+            } label: {
+                Label("添加 GitHub 仓库", systemImage: "link.badge.plus")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .tint(Theme.accent)
+            .disabled(isUpdating)
+
+            Button {
+                guard !isUpdating else { return }
+                isUpdating = true
+                Task {
+                    await store.updateNow()
+                    isUpdating = false
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(isUpdating ? "正在更新音源…" : "立即更新音源")
+                    Text("从所有已订阅的 GitHub 仓库重新拉取最新脚本")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .tint(Theme.accent)
+            .disabled(isUpdating || store.subscribedGitHubRepoURLs.isEmpty)
+
+            if let lastUpdateDate = store.lastUpdateDate {
+                HStack {
+                    Text("上次更新")
+                    Spacer()
+                    Text(lastUpdateDate.formatted(date: .abbreviated, time: .shortened))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let lastUpdateResult = store.lastUpdateResult {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("上次更新结果")
+                    Text(lastUpdateResult)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            // 开启后每次更新都会先清空本机全部音源，再只按已启用的仓库重新导入。
+            Toggle("更新时清空并覆盖全部音源", isOn: Binding(
+                get: { store.forceReplaceOnRepoUpdate },
+                set: { store.forceReplaceOnRepoUpdate = $0 }
+            ))
+            .tint(Theme.accent)
+
+            // 默认走匿名请求；开启后才需要填令牌。
+            Toggle("使用 GitHub 访问令牌", isOn: Binding(
+                get: { store.gitHubTokenEnabled },
+                set: { enabled in
+                    store.setGitHubTokenEnabled(enabled)
+                    if !enabled { isEditingToken = false; tokenDraft = "" }
+                }
+            ))
+            .tint(Theme.accent)
+
+            if store.gitHubTokenEnabled {
+                if store.hasGitHubToken && !isEditingToken {
+                    HStack {
+                        Text("令牌")
+                        Spacer()
+                        Text(store.maskedGitHubToken)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("更换令牌") {
+                        tokenDraft = ""
+                        isEditingToken = true
+                    }
+                    .tint(Theme.accent)
+                    Button("清除令牌", role: .destructive) {
+                        store.saveGitHubToken("")
+                        tokenDraft = ""
+                        isEditingToken = false
+                    }
+                    .tint(Theme.accent)
+                } else {
+                    SecureField("粘贴 GitHub 访问令牌（ghp_…）", text: $tokenDraft)
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .autocorrectionDisabled()
+                    Button("保存令牌") {
+                        store.saveGitHubToken(tokenDraft)
+                        tokenDraft = ""
+                        isEditingToken = false
+                    }
+                    .tint(Theme.accent)
+                    .disabled(tokenDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if store.hasGitHubToken {
+                        Button("取消") {
+                            tokenDraft = ""
+                            isEditingToken = false
+                        }
+                        .tint(Theme.accent)
+                    }
+                }
+            }
+        } header: {
+            Text("GitHub 音源仓库订阅")
+        } footer: {
+            Text("输入一个公开的 GitHub 仓库链接进行订阅。订阅后只保存链接，不会立刻导入；点「立即更新音源」时才会把仓库里全部 .js 音源文件拉取并导入，之后每天启动时自动更新一次。默认使用匿名请求，GitHub 按出口 IP 每小时只允许 60 次，多人共用网络时很容易被限流；更新被限流时可以先切换网络节点重试，或者开启并使用访问令牌（按账号每小时 5000 次）。令牌只保存在本机钥匙串里。开启「更新时清空并覆盖全部音源」后，每次更新（含启动时的自动更新）会先删除本机全部音源（包括手动添加的），再只按已启用的仓库重新导入；只要有任一仓库取不到文件列表，本次就不会删除任何音源。")
+        }
+    }
+
+    /// 仓库名作标题、完整链接作副标题，右侧开关控制这个仓库是否参与自动更新。
+    private func row(_ address: String) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(URL(string: address)?.lastPathComponent ?? address)
+                Text(address)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Toggle(isOn: Binding(get: { store.isRepoEnabled(address) },
+                                 set: { store.setRepoEnabled(address, enabled: $0) })) {}
+                .labelsHidden()
+                .tint(Theme.accent)
+                .accessibilityLabel("自动更新 \(URL(string: address)?.lastPathComponent ?? address)")
+        }
+        .contextMenu {
+            Button(role: .destructive) {
+                store.toggleRepoSubscription(address)
+            } label: {
+                Label("取消订阅", systemImage: "trash")
+            }
+        }
     }
 }

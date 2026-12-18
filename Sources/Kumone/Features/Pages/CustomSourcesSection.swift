@@ -6,6 +6,9 @@ import UniformTypeIdentifiers
 final class CustomSourcesPresentation: ObservableObject {
     @Published var showsLinkPrompt = false
     @Published var link = ""
+    /// GitHub 音源仓库订阅的输入框与提示。
+    @Published var showsRepoPrompt = false
+    @Published var repoLink = ""
     @Published var isImporting = false
     @Published var importError: String?
     @Published var pendingDeletion: CustomSource?
@@ -85,6 +88,19 @@ final class CustomSourcesPresentation: ObservableObject {
         run { try await CustomSourceStore.shared.importOnline(address) }
     }
 
+    /// 添加 GitHub 音源仓库订阅：这里只保存链接，不下载脚本。
+    /// 脚本在「立即更新音源」或每日自动更新时才会导入。
+    func importGitHubRepo(_ address: String) {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !CustomSourceStore.shared.isRepoSubscribed(trimmed) else {
+            ToastCenter.shared.show(String(localized: "这个仓库已经订阅了"))
+            return
+        }
+        CustomSourceStore.shared.toggleRepoSubscription(trimmed)
+        ToastCenter.shared.show(String(localized: "已添加 GitHub 音源仓库订阅"))
+    }
+
     private func run(_ operation: @escaping @MainActor () async throws -> CustomSource) {
         guard !isImporting else {
             ToastCenter.shared.show(String(localized: "正在导入音源，请稍候"))
@@ -113,6 +129,7 @@ struct CustomSourcesSection: View {
     @ObservedObject var presentation: CustomSourcesPresentation
     @EnvironmentObject private var fileImporter: FilePicker
     @Environment(\.openURL) private var openURL
+    @State private var showingClearAllConfirm = false
     #if os(iOS)
     @Environment(\.editMode) private var editMode
     private var isReordering: Bool { editMode?.wrappedValue.isEditing == true }
@@ -160,6 +177,17 @@ struct CustomSourcesSection: View {
             }
             .tint(Theme.accent)
             if presentation.isImporting { ProgressView("正在导入音源…") }
+
+            // 一键清空，只在确实有音源时出现。
+            if !store.sources.isEmpty {
+                Button(role: .destructive) {
+                    showingClearAllConfirm = true
+                } label: {
+                    actionLabel("清空所有音源", systemImage: "trash")
+                }
+                .tint(Theme.accent)
+                .disabled(presentation.isImporting)
+            }
         } header: {
             HStack {
                 Text("自定义音源")
@@ -177,6 +205,16 @@ struct CustomSourcesSection: View {
         }
         .disabled(presentation.isImporting)
         .task { await store.loadEnabled() }
+        .alert("清空所有音源？", isPresented: $showingClearAllConfirm) {
+            Button("清空", role: .destructive) { CustomSourceStore.shared.removeAll() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            if store.subscribedGitHubRepoURLs.isEmpty {
+                Text("将删除全部已导入的第三方音源，此操作不可撤销。")
+            } else {
+                Text("将删除全部已导入的第三方音源，此操作不可撤销。已订阅的 GitHub 仓库会在下次更新时重新导入。")
+            }
+        }
         #if os(iOS)
         .onChange(of: store.sources.count) { count in
             if count < 2, isReordering { setReordering(false) }
@@ -380,6 +418,18 @@ struct CustomSourcesPresenter: ViewModifier {
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("输入音源脚本的下载地址")
+            }
+            .alert("从 GitHub 仓库导入", isPresented: $presentation.showsRepoPrompt) {
+                TextField("https://github.com/owner/repo", text: $presentation.repoLink)
+                    #if os(iOS)
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+                Button("导入") { presentation.importGitHubRepo(presentation.repoLink) }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("输入 GitHub 音源仓库链接，更新时会把仓库里全部 .js 音源文件导入")
             }
             .alert("导入失败", isPresented: Binding(get: { presentation.importError != nil },
                                                 set: { if !$0 { presentation.importError = nil } })) {

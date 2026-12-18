@@ -3,6 +3,10 @@ import SwiftUI
 struct AlbumDetailView: View {
     let albumID: Int
 
+    init(albumID: Int) {
+        self.albumID = albumID
+    }
+
     @State private var album: AlbumDetail?
     @State private var tracks: [Track] = []
     @State private var otherAlbums: [AlbumSummary] = []
