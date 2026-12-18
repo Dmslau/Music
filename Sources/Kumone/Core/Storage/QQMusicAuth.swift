@@ -1729,6 +1729,27 @@ final class QQMusicAuth: ObservableObject {
         }
     }
 
+    /// 把播放上报到 QQ 的云端「最近播放」记录（官方听歌记录）。
+    func reportRecentPlay(songID: Int, songMid: String) async {
+        guard isLoggedIn, songID > 0, !songMid.isEmpty else { return }
+        let payload: [String: Any] = [
+            "comm": androidComm(),
+            "req_0": [
+                "module": "music.musicasset.PlayRecentlyWrite",
+                "method": "ReportPlayRecentlyInfo",
+                "param": [
+                    "data": [[
+                        "id": String(songID),
+                        "type": 2,
+                        "lastTime": Int(Date().timeIntervalSince1970),
+                        "listenCnt": 1,
+                        "auxillaryID": songMid,
+                    ]],
+                ],
+            ],
+        ]
+        _ = await postMusicu(payload)
+    }
     func fetchListeningRank(week: Bool) async -> [PlayRecord] {
         guard isLoggedIn else { return [] }
         let now = Date().timeIntervalSince1970
@@ -4326,3 +4347,4 @@ extension QQMusicAuth {
         return ""
     }
 }
+

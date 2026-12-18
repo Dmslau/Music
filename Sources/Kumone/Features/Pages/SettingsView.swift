@@ -276,6 +276,7 @@ struct SettingsView: View {
     }
 
     private var matchesPlaybackSourceRow: Bool { matchesSearch("播放来源", "音源模式", "账号切换", "自动", "自定义") }
+    private var matchesOfficialReportRow: Bool { matchesSearch("官方回传", "回传", "听歌记录", "第三方音源") }
     private var matchesQualityRows: Bool { matchesSearch("音质", "Wi-Fi 音质", "移动数据音质", "下载音质", "无损", "Hi-Res") }
     private var matchesSoundEffectsRow: Bool { matchesSearch("音效", "均衡器", "EQ") }
     private var matchesSleepTimerRow: Bool { matchesSearch("睡眠定时", "定时关闭") }
@@ -284,7 +285,7 @@ struct SettingsView: View {
     private var matchesAutoResumeRow: Bool { matchesSearch("自动续播", "主动暂停时不续播", "续播") }
     private var matchesPlaybackSection: Bool {
         matchesSearch("播放与音效", "播放") || matchesPlaybackSourceRow || matchesQualityRows
-            || matchesSoundEffectsRow || matchesSleepTimerRow || matchesAutoMixRow || matchesAutoResumeRow || matchesConcurrentPlaybackRow
+            || matchesOfficialReportRow || matchesSoundEffectsRow || matchesSleepTimerRow || matchesAutoMixRow || matchesAutoResumeRow || matchesConcurrentPlaybackRow
     }
 
     private var matchesCustomSourcesSection: Bool { matchesSearch("自定义音源", "音源", "脚本", "导入", "GitHub", "仓库", "令牌", "订阅") }
@@ -756,6 +757,12 @@ struct SettingsView: View {
                     .labelsHidden()
                     .pickerStyle(.menu)
                 }
+                }
+                if matchesSearch("播放与音效", "播放") || matchesOfficialReportRow {
+                    Toggle("使用官方回传", isOn: $settings.officialPlaybackReporting)
+                    Text("使用第三方音源播放时，仍向该歌曲所属的官方平台回传听歌记录（最近播放、听歌排行）；需要登录对应平台账号。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 if matchesSearch("播放与音效", "播放") || matchesQualityRows {
                 if qualityOptions.isEmpty {
@@ -1902,3 +1909,5 @@ private struct GitHubRepoSubscriptionSection: View {
         }
     }
 }
+
+

@@ -399,6 +399,8 @@ final class SettingsManager: ObservableObject {
         static let allowConcurrentPlayback = "settings.allowConcurrentPlayback"
         static let autoResumeOnLaunch = "settings.autoResumeOnLaunch"
         static let autoResumeSkipsUserPause = "settings.autoResumeSkipsUserPause"
+        /// 使用第三方音源播放时，仍向官方平台回传听歌记录。
+        static let officialPlaybackReporting = "settings.officialPlaybackReporting"
         /// 上一次退出时播放器是否正在播放：用来区分「用户主动暂停」与「被系统终止」。
         /// 只由播放器在落盘时写，不出现在设置界面。
         static let lastSessionWasPlaying = "player.lastSessionWasPlaying"
@@ -750,6 +752,11 @@ final class SettingsManager: ObservableObject {
     /// 上一次是用户自己按了暂停（而不是被系统/崩溃终止）时，冷启动不续播。
     @Published var autoResumeSkipsUserPause: Bool {
         didSet { UserDefaults.standard.set(autoResumeSkipsUserPause, forKey: Keys.autoResumeSkipsUserPause) }
+    }
+
+    /// 使用第三方音源播放时，是否仍向该歌曲所属官方平台回传听歌记录（最近播放 / 听歌排行）。
+    @Published var officialPlaybackReporting: Bool {
+        didSet { UserDefaults.standard.set(officialPlaybackReporting, forKey: Keys.officialPlaybackReporting) }
     }
 
     /// 上一次落盘时播放器是否在放。仅播放器读写。
@@ -1381,6 +1388,7 @@ final class SettingsManager: ObservableObject {
         autoResumeOnLaunch = defaults.object(forKey: Keys.autoResumeOnLaunch) as? Bool ?? false
         autoResumeSkipsUserPause =
             defaults.object(forKey: Keys.autoResumeSkipsUserPause) as? Bool ?? true
+        officialPlaybackReporting = defaults.object(forKey: Keys.officialPlaybackReporting) as? Bool ?? false
         lastSessionWasPlaying =
             defaults.object(forKey: Keys.lastSessionWasPlaying) as? Bool ?? false
         #if os(macOS)
@@ -1694,3 +1702,5 @@ struct LyricFlowSlice {
         ramp.color(at: start + (end - start) * min(1, max(0, f)))
     }
 }
+
+

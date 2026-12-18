@@ -2836,14 +2836,31 @@ final class PlayerService: ObservableObject {
 
     // MARK: - Scrobble
 
+    /// 当前这一首是否由第三方音源（自定义音源脚本）提供音频。
+    private var isPlayingCustomSource: Bool {
+        customSourcePlatform != nil || playbackStream?.isCustomSource == true
+            || customPlaybackFile != nil || directCustomStream != nil
+    }
+
+    /// 歌曲所属的官方平台：优先看歌曲元数据，其次看 QQ 曲库登记。
+    private func officialPlatform(for track: Track) -> ProviderSongSource {
+        if let source = track.platformSong?.source { return source }
+        if QQMusicAuth.shared.trackMeta(for: track.id) != nil { return .qq }
+        return .netease
+    }
+
     private func scrobbleStartIfNeeded() {
         guard let track = currentTrack, !startScrobbled else { return }
         startScrobbled = true
+        // 第三方音源默认不回传官方听歌记录；打开「使用官方回传」后才照常上报。
+        if isPlayingCustomSource, !SettingsManager.shared.officialPlaybackReporting { return }
         let trackID = track.id
         let sourceID = source.sourceID
         let providerSong = track.platformSong
+        let platform = officialPlatform(for: track)
+        let qqMid = providerSong?.qqMid ?? QQMusicAuth.shared.trackMeta(for: track.id)?.mid
         Task.detached {
-            switch providerSong?.source {
+            switch platform {
             case .kugou:
                 if let songID = providerSong?.kugouMixSongID ?? providerSong?.kugouAlbumAudioId, !songID.isEmpty {
                     try? await KugouMusicAPI.shared.uploadPlayHistory(songID: songID, playedAt: Date())
@@ -2857,8 +2874,10 @@ final class PlayerService: ObservableObject {
                     try? await BodianMusicAPI.shared.appendRecentPlay(musicID: mid)
                 }
             case .qq:
-                break
-            case .netease, nil:
+                if let qqMid, !qqMid.isEmpty {
+                    await QQMusicAuth.shared.reportRecentPlay(songID: trackID, songMid: qqMid)
+                }
+            case .netease:
                 await MusicAPI.scrobbleStart(trackID: trackID, sourceID: sourceID)
             }
         }
@@ -2867,13 +2886,14 @@ final class PlayerService: ObservableObject {
     private func scrobbleIfNeeded(completed: Bool) {
         guard let track = currentTrack, !scrobbled, progress > 1 else { return }
         scrobbled = true
+        if isPlayingCustomSource, !SettingsManager.shared.officialPlaybackReporting { return }
+        guard officialPlatform(for: track) == .netease else { return }
         let seconds = completed ? Int(duration) : Int(progress)
         let sourceID = source.sourceID
         Task.detached {
             await MusicAPI.scrobbleFinish(trackID: track.id, sourceID: sourceID, seconds: seconds)
         }
     }
-
     // MARK: - Shuffle helpers
 
     private func reshuffle(keeping first: Track) {
@@ -3658,3 +3678,4 @@ private extension PlayerService {
 private extension PlayerService { func cancelMix() {} }
 #endif
 #endif
+
