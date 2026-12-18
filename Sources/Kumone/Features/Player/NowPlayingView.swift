@@ -1,0 +1,3151 @@
+import SwiftUI
+
+private struct PlayerBackdropInkKey: EnvironmentKey {
+    static let defaultValue: Color? = nil
+}
+extension EnvironmentValues {
+    var playerBackdropInk: Color? {
+        get { self[PlayerBackdropInkKey.self] }
+        set { self[PlayerBackdropInkKey.self] = newValue }
+    }
+}
+
+/// Immersive full-window now-playing page: artwork-tinted gradient backdrop,
+/// large artwork on the left, big synced lyrics on the right.
+struct NowPlayingView: View {
+    let onOpenDestination: (Destination) -> Void
+
+    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
+    @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
+    #if os(macOS)
+    @EnvironmentObject private var artworkStore: NowPlayingArtworkStore
+    #endif
+    #if os(iOS)
+    @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
+    @Environment(\.dismissNowPlayingDragAction) private var dismissNowPlayingDragAction
+    @Environment(\.accessibilityReduceMotion) private var reducePlayerMotion
+    #endif
+
+    #if os(iOS)
+    var backgroundColorScheme: ColorScheme = .dark
+    @AppStorage("player.artworkFlow") private var artworkFlow = true
+    @State private var loadedArtwork = CachedImageState()
+    @StateObject private var motionCover = MotionCoverModel()
+    @State private var lyricBackdropLightness = 0.0
+    // Sample the cover once, not every animation frame. The static gradient is dark.
+    private var backdropInk: Color {
+        let gain = backgroundColorScheme == .dark ? 0.73 : 0.98
+        return artworkFlow && lyricBackdropLightness * gain > 0.50 ? .black : .white
+    }
+    private static func artworkLightness(_ image: PlatformImage) -> Double {
+        guard let cg = image.cgImageRef else { return 0 }
+        var pixels = [UInt8](repeating: 0, count: 12 * 12 * 4)
+        return pixels.withUnsafeMutableBytes { bytes -> Double in
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(data: bytes.baseAddress, width: 12, height: 12,
+                    bitsPerComponent: 8, bytesPerRow: 48, space: space,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+            else { return 0 }
+            ctx.interpolationQuality = .medium
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 12, height: 12))
+            var total = 0.0
+            for i in stride(from: 0, to: bytes.count, by: 4) {
+                total += Double(bytes[i]) * 0.299 + Double(bytes[i+1]) * 0.587 + Double(bytes[i+2]) * 0.114
+            }
+            return total / (144 * 255)
+        }
+    }
+    @State private var loadedArtworkColors: ArtworkColors = .fallback
+    #endif
+    @State private var showLyricsOnMobile = UserDefaults.standard.bool(forKey: "player.nowPlayingShowsLyrics")
+    @State private var showQueueOnMobile = false
+    /// Lyrics or comments in the regular page's right column (macOS, iPad).
+    @State private var regularColumnPage = RegularColumnPage.lyrics
+    /// 「播放时收起操控栏」的收起态与活动代次：3 秒没有操作就把上一首/播放/下一首那排收起来。
+    /// 放在平台守卫外面，`immersiveControls` 在两端都要能编译。
+    @State private var transportCollapsed = false
+    @State private var controlsActivityGeneration = 0
+    #if os(iOS)
+    @State private var showSoundEffects = false
+    /// Held here rather than by the controls so the panel can sit above the
+    /// whole page, with a catcher that closes it on a tap anywhere else.
+    @State private var showsVolumeControl = false
+    /// 底部「评论区」按钮弹出的评论面板。
+    @State private var bottomCommentsTrack: Track?
+    @State private var suppressLyricsTapUntil = Date.distantPast
+    #endif
+
+    var body: some View {
+        GeometryReader { geo in
+            #if os(iOS)
+            let isCompact = geo.size.width < 720 && geo.size.width <= geo.size.height
+            #else
+            let isCompact = geo.size.width < 720
+            #endif
+            ZStack {
+                backdrop(isCompact: isCompact)
+
+                #if os(macOS)
+                landscapeImmersiveLayout(size: geo.size)
+                #else
+                if isCompact {
+                    compactLayout(size: geo.size)
+                } else {
+                    switch settings.landscapeNowPlayingStyle {
+                    case .classic:
+                        regularLayout(size: geo.size)
+                    case .immersive:
+                        landscapeImmersiveLayout(size: geo.size)
+                    }
+                }
+                #endif
+            }
+            // Pin to the screen width so an intrinsically-wide child can never
+            // stretch the ZStack and push the corner overlays off-screen.
+            .frame(width: geo.size.width)
+            #if os(iOS)
+            .environment(\.playerBackdropInk, showsMotionCover(isCompact: isCompact) ? .white : backdropInk)
+            .overlayPreferenceValue(CompactVolumeButtonAnchorKey.self) { anchor in
+                volumeLayer(buttonAnchor: anchor)
+            }
+            #endif
+            #if os(macOS)
+            .overlay(alignment: .topTrailing) {
+                // Toward the top-trailing corner, level with the window
+                // buttons (#128): a 36pt bubble whose center matches the 14pt
+                // traffic lights (y 19…33 inside the 52pt titlebar). Clear of
+                // the leading corner, where the sidebar toggle sits on the
+                // page below.
+                collapseButton(diameter: 36, glyphSize: 14)
+                    .padding(.top, 8)
+                    .padding(.trailing, 24)
+            }
+            #else
+            .overlay(alignment: .topLeading) {
+                if showsClassicChrome(isCompact: isCompact) {
+                    collapseButton(diameter: 36, glyphSize: 14)
+                        .padding(.top, 20)
+                        .padding(.leading, 20)
+                }
+            }
+            #endif
+            .overlay(alignment: .topTrailing) {
+                if isCompact, showsClassicChrome(isCompact: isCompact) {
+                    HStack(spacing: 8) {
+                        #if os(iOS)
+                        SoundEffectsButton(
+                            action: { showSoundEffects = true },
+                            diameter: 36,
+                            glyphSize: 14
+                        )
+                        #endif
+
+                        Button {
+                            withAnimation(AppAnimation.standard) {
+                                showLyricsOnMobile.toggle()
+                            }
+                        } label: {
+                            Image(systemName: showLyricsOnMobile ? "music.note" : "quote.bubble")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(showLyricsOnMobile ? Theme.accent : .white.opacity(0.85))
+                                .frame(width: 36, height: 36)
+                                .background(.white.opacity(0.12), in: Circle())
+                        }
+                        .buttonStyle(.pressable)
+                    }
+                    .padding(.top, 20)
+                    .padding(.trailing, 20)
+                }
+            }
+        }
+        #if os(macOS)
+        // The window toolbar is hidden while this page is up, but SwiftUI keeps
+        // reserving its safe area, which pushed the whole immersive layout —
+        // close button included — a toolbar's height down from the window top.
+        // iOS keeps its safe area: there the inset is the status bar / notch.
+        .ignoresSafeArea()
+        #endif
+        .preferredColorScheme(.dark)
+        #if os(iOS)
+        .soundEffectsPresentation(
+            isPresented: $showSoundEffects,
+            settings: settings
+        )
+        .modifier(OfflinePlaybackAlert(player: player, onDownloads: { onOpenDestination(.downloaded) },
+            enabled: player.showNowPlaying && !showQueueOnMobile))
+        .modifier(MeteredDownloadAlert(enabled: player.showNowPlaying && !showQueueOnMobile))
+        .sheet(isPresented: $showQueueOnMobile) {
+            IOSPlaybackQueueView()
+                .modifier(OfflinePlaybackAlert(player: player, onDownloads: {
+                    showQueueOnMobile = false
+                    onOpenDestination(.downloaded)
+                }))
+                .modifier(MeteredDownloadAlert())
+        }
+        #endif
+        #if os(iOS)
+        .task(id: currentArtworkURL) {
+            await loadArtwork()
+        }
+        .task(id: MotionCoverRequest(trackID: player.currentTrack?.id, enabled: motionCoverEnabled,
+                                     presented: player.showNowPlaying)) {
+            guard player.showNowPlaying else { return }
+            await motionCover.load(motionCoverEnabled ? player.currentTrack : nil)
+        }
+        #endif
+        #if os(iOS)
+        .onAppear {
+            showQueueOnMobile = false
+        }
+        .onChange(of: settings.nowPlayingMode) { _ in
+            showQueueOnMobile = false
+        }
+        .onChange(of: showLyricsOnMobile) { shown in
+            UserDefaults.standard.set(shown, forKey: "player.nowPlayingShowsLyrics")
+        }
+        #endif
+        #if os(macOS)
+        .onExitCommand {
+            close()
+        }
+        #endif
+    }
+
+    private var hasLyricsColumn: Bool {
+        if let lyrics = player.lyrics, !lyrics.isEmpty { return true }
+        return player.lyrics == nil // still loading — keep layout stable
+    }
+
+    private func close() {
+        #if os(iOS)
+        if let dismissNowPlayingAction {
+            dismissNowPlayingAction()
+        } else {
+            withAnimation(NowPlayingPresentationMetrics.presentationAnimation) {
+                player.showNowPlaying = false
+            }
+        }
+        #else
+        player.showNowPlaying = false
+        #endif
+    }
+
+    private func showsClassicChrome(isCompact: Bool) -> Bool {
+        #if os(iOS)
+        return !isCompact || settings.nowPlayingMode == .classic
+        #else
+        return true
+        #endif
+    }
+
+    /// Collapse back to the browse UI. Shared by both platforms so the macOS
+    /// layout can park it beside the window buttons (#128).
+    private func collapseButton(diameter: CGFloat, glyphSize: CGFloat) -> some View {
+        Button {
+            close()
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: glyphSize, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.85))
+                .frame(width: diameter, height: diameter)
+                .background(.white.opacity(0.12), in: Circle())
+        }
+        .buttonStyle(.pressable)
+    }
+
+    // MARK: - Backdrop
+
+    private var artworkImage: PlatformImage? {
+        #if os(macOS)
+        artworkStore.artwork
+        #else
+        loadedArtwork.image(for: currentArtworkURL)
+        #endif
+    }
+
+    private var colors: ArtworkColors {
+        #if os(macOS)
+        artworkStore.colors
+        #else
+        artworkImage == nil ? .fallback : loadedArtworkColors
+        #endif
+    }
+
+    @ViewBuilder private func backdrop(isCompact: Bool) -> some View {
+        #if os(iOS)
+        let immersive = showsMotionCover(isCompact: isCompact)
+        if artworkFlow {
+            PlayerFlowArtwork(key: player.currentTrack?.album.picUrl, preview: artworkImage,
+                              colors: colors, playing: player.isPlaying && !immersive)
+                .environment(\.colorScheme, backgroundColorScheme)
+                .background(ArtworkRotationObserver().allowsHitTesting(false))
+                .overlay { motionCoverLayer(isCompact: isCompact, immersive: immersive) }
+                .animation(.easeInOut(duration: 0.45), value: motionCover.cover)
+        } else {
+            staticBackdrop
+                .overlay { motionCoverLayer(isCompact: isCompact, immersive: immersive) }
+                .animation(.easeInOut(duration: 0.45), value: motionCover.cover)
+        }
+        #else
+        staticBackdrop
+        #endif
+    }
+
+    #if os(iOS)
+    private struct MotionCoverRequest: Equatable {
+        let trackID: Int?
+        let enabled: Bool
+        let presented: Bool
+    }
+
+    private var motionCoverEnabled: Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && settings.motionCoverEnabled && !reducePlayerMotion
+    }
+
+    private func showsMotionCover(isCompact: Bool) -> Bool {
+        motionCover.isReady(for: player.currentTrack) && !showLyricsOnMobile && isCompact && settings.nowPlayingMode != .vinyl
+    }
+
+    @ViewBuilder
+    private func motionCoverLayer(isCompact: Bool, immersive: Bool) -> some View {
+        if let cover = motionCover.cover, isCompact && settings.nowPlayingMode != .vinyl {
+            NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
+                                  onReady: { motionCover.markReady(cover) })
+                .opacity(immersive ? 1 : 0)
+                .animation(.easeInOut(duration: 0.45), value: immersive)
+                .id(cover.url)
+                .transition(.opacity)
+        }
+    }
+    #endif
+
+    private var staticBackdrop: some View {
+        ZStack {
+            LinearGradient(
+                colors: [colors.primary, colors.secondary],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            )
+            RadialGradient(
+                colors: [.white.opacity(0.12), .clear],
+                center: .topLeading, startRadius: 0, endRadius: 700
+            )
+            LinearGradient(
+                colors: [.clear, .black.opacity(0.35)],
+                startPoint: .top, endPoint: .bottom
+            )
+        }
+        .ignoresSafeArea()
+        .animation(.easeInOut(duration: 0.8), value: colors)
+    }
+
+    #if os(iOS)
+    private var currentArtworkURL: URL? {
+        player.currentTrack?.album.picUrl?.resizedImageURL(1200)
+    }
+
+    private func loadArtwork() async {
+        lyricBackdropLightness = 0
+        loadedArtworkColors = .fallback
+        guard let urlString = player.currentTrack?.album.picUrl,
+              let url = currentArtworkURL else {
+            loadedArtwork = CachedImageState()
+            return
+        }
+        loadedArtwork = CachedImageState(url: url)
+        let image = await ImageCache.shared.image(for: url) { preview in
+            applyArtwork(preview, for: url, cacheKey: urlString)
+        }
+        if let image { applyArtwork(image, for: url, cacheKey: urlString) }
+    }
+
+    private func applyArtwork(_ image: PlatformImage, for url: URL, cacheKey: String) {
+        guard !Task.isCancelled, currentArtworkURL == url else { return }
+        lyricBackdropLightness = Self.artworkLightness(image)
+        loadedArtwork.finish(image, for: url)
+        loadedArtworkColors = ArtworkPalette.extract(from: image, cacheKey: cacheKey)
+    }
+    #endif
+
+    // MARK: - Layouts
+
+    private func regularLayout(size: CGSize) -> some View {
+        // Everything below the artwork needs ~300pt; shrink the artwork on
+        // short displays (iPhone landscape) instead of clipping it.
+        let artworkSize = max(120, min(340, size.width * 0.32, size.height - 300))
+        // Cap the two-column band and centre it. Spreading each column to
+        // `.infinity` across an ultra-wide display (iPad landscape, ~1368pt)
+        // left the left column's content floating in an oversized half and a
+        // wide blank gutter on the right (#62).
+        let maxBandWidth: CGFloat = hasRegularRightColumn ? 1040 : 560
+        return HStack(spacing: 0) {
+            leftColumn(artworkSize: artworkSize)
+                .frame(maxWidth: .infinity)
+            if hasRegularRightColumn {
+                regularRightColumn
+                    .frame(maxWidth: .infinity)
+            }
+        }
+        .frame(maxWidth: maxBandWidth)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 48)
+        .padding(.vertical, size.height < 500 ? 24 : 40)
+    }
+
+    /// Reference layout: cover and transport at left, lyrics or comments at right.
+    private func landscapeImmersiveLayout(size: CGSize) -> some View {
+        let gap = min(26, max(12, size.height * 0.06))
+        let side = min(48, max(24, size.width * 0.05))
+        let artworkSize = min(168, max(68, size.height * 0.26))
+        // Reduce the downward offset on short screens to leave room at the bottom.
+        let controlsOffset = min(14, max(0, (size.height - 260) / 5))
+        let lyricInset = max(42, size.height * 0.4)
+        return HStack(spacing: side) {
+            VStack(spacing: gap) {
+                artworkView(size: artworkSize)
+                    .scaleEffect(1.08)
+                VStack(spacing: gap) {
+                    trackMetaView
+                    VStack(spacing: 14) {
+                        NowPlayingScrubber()
+                        landscapeTransportRow
+                    }
+                }
+                .offset(y: controlsOffset)
+            }
+            .frame(maxWidth: 380)
+            .frame(maxWidth: .infinity)
+
+            Group {
+                if regularColumnPage == .comments, let track = commentsTrack {
+                    RegularCommentsPanel(track: track)
+                        .id(track.id)
+                } else {
+                    lyricsScroll(topInset: lyricInset, bottomInset: lyricInset, horizontalPadding: 4)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: 1040)
+        .padding(.horizontal, side)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var landscapeTransportRow: some View {
+        let showsComments = regularColumnPage == .comments && commentsTrack != nil
+        return HStack(spacing: 0) {
+            Group {
+                if let track = player.currentTrack {
+                    let liked = account.isLiked(track)
+                    favoriteCircleButton(track: track, liked: liked, size: 15)
+                    .accessibilityLabel(liked ? "取消喜欢" : "喜欢")
+                } else {
+                    Color.clear.frame(width: 40, height: 40)
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            // 横屏这一排和竖屏、紧凑版保持一致：漫游里"上一首"没有意义，
+            // 换成就地删除（不喜欢），把当前这首从漫游队列里剔掉。
+            if player.isFMMode {
+                circleButton(icon: "trash", size: 16) { player.fmTrash() }
+                    .accessibilityLabel("不喜欢，换一首")
+                    .frame(maxWidth: .infinity)
+            } else {
+                circleButton(icon: "backward.fill", size: 16) { player.previous() }
+                    .accessibilityLabel("上一首")
+                    .frame(maxWidth: .infinity)
+            }
+            playPauseButton()
+                .frame(maxWidth: .infinity)
+            circleButton(icon: "forward.fill", size: 16) { player.next() }
+                .accessibilityLabel("下一首")
+                .frame(maxWidth: .infinity)
+
+            circleButton(icon: showsComments ? "quote.bubble" : "text.bubble",
+                         size: 16, tint: showsComments ? Theme.accent : nil) {
+                regularColumnPage = showsComments ? .lyrics : .comments
+            }
+            .disabled(commentsTrack == nil)
+            .accessibilityLabel(showsComments ? "显示歌词" : "显示评论")
+            .accessibilityAddTraits(showsComments ? .isSelected : [])
+            .frame(maxWidth: .infinity)
+        }
+        .accessibilityIdentifier("landscapeTransportRow")
+    }
+
+    @ViewBuilder
+    private func compactLayout(size: CGSize) -> some View {
+        #if os(iOS)
+        switch settings.nowPlayingMode {
+        case .vinyl:
+            vinylCompactLayout(size: size)
+        case .classic:
+            classicCompactLayout(size: size)
+        case .immersive:
+            immersiveCompactLayout(size: size)
+        case .minimal:
+            minimalCompactLayout(size: size)
+        }
+        #else
+        switch settings.nowPlayingMode {
+        case .vinyl:
+            vinylCompactLayout(size: size)
+        default:
+            classicCompactLayout(size: size)
+        }
+        #endif
+    }
+
+    private func vinylCompactLayout(size: CGSize) -> some View {
+        let discDimension = min(size.width - 64, size.height * 0.42, 320)
+        let showsVinyl = !showLyricsOnMobile
+
+        return VStack(spacing: 0) {
+            #if os(iOS)
+            Color.clear.frame(
+                height: NowPlayingPresentationMetrics.immersiveHeaderTopInset
+            )
+
+            CompactTrackHeader(
+                showsExpandedArtwork: showsVinyl,
+                onOpenDestination: onOpenDestination,
+                onOpenSoundEffects: { showSoundEffects = true },
+                onToggleVolume: { showsVolumeControl.toggle() }
+            )
+                .padding(.bottom, 10)
+            #else
+            Spacer().frame(height: 30)
+            trackMetaView
+                .padding(.bottom, 10)
+            #endif
+
+            ZStack {
+                if showsVinyl {
+                    VStack(spacing: 12) {
+                        Spacer(minLength: 4)
+
+                        VinylTurntableView(
+                            artworkImage: artworkImage,
+                            isPlaying: player.isPlaying,
+                            trackId: player.currentTrack?.id,
+                            size: discDimension,
+                            onTap: {
+                                withAnimation(AppAnimation.standard) {
+                                    showLyricsOnMobile = true
+                                }
+                            },
+                            onNextTrack: {
+                                player.next()
+                            },
+                            onPreviousTrack: {
+                                player.previous()
+                            }
+                        )
+                        .accessibilityIdentifier("vinylTurntable")
+
+                        MiniLyricsView(onOpen: {
+                            withAnimation(AppAnimation.standard) {
+                                showLyricsOnMobile = true
+                            }
+                        })
+                        .frame(maxWidth: .infinity, maxHeight: 70)
+
+                        Spacer(minLength: 0)
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 0.95)))
+                } else {
+                    #if os(iOS)
+                    NowPlayingLyricsPager(isShown: true, horizontalInset: 32, suppressLyricsTapUntil: $suppressLyricsTapUntil) {
+                        IOSImmersiveLyricsColumn()
+                            .contentShape(Rectangle())
+                            .onTapGesture { handleImmersiveLyricsTap() }
+                            .simultaneousGesture(
+                                TapGesture().onEnded {
+                                    guard transportCollapsed, settings.hideTransportWhilePlaying else { return }
+                                    registerControlsActivity()
+                                }
+                            )
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 12).onEnded { value in
+                                    guard transportCollapsed, settings.hideTransportWhilePlaying else { return }
+                                    let dy = value.translation.height
+                                    // 收起态下滑才把操控栏叫回来：上滑是往后面的词看，属于看歌词本身。
+                                    guard dy > 12, abs(dy) > abs(value.translation.width) else { return }
+                                    registerControlsActivity()
+                                }
+                            )
+                    }
+                    .transition(.opacity.combined(with: .scale(scale: 1.05)))
+                    #else
+                    lyricsColumn
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(AppAnimation.standard) {
+                                showLyricsOnMobile = false
+                            }
+                        }
+                        .transition(.opacity.combined(with: .scale(scale: 1.05)))
+                    #endif
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            #if os(iOS)
+            immersiveControls
+            #else
+            VStack(spacing: 12) {
+                NowPlayingScrubber()
+                    .padding(.horizontal, 24)
+                controls()
+            }
+            .padding(.bottom, 24)
+            #endif
+        }
+        .frame(width: max(size.width - 64, 0))
+        .padding(.horizontal, 32)
+    }
+
+    private func classicCompactLayout(size: CGSize) -> some View {
+        let artworkDim = min(size.width - 64, size.height * 0.38, 300)
+        return VStack(spacing: 20) {
+            Spacer().frame(height: 44)
+            if showLyricsOnMobile {
+                #if os(iOS)
+                NowPlayingLyricsPager(isShown: true, horizontalInset: 16, suppressLyricsTapUntil: $suppressLyricsTapUntil) {
+                    lyricsColumn
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.opacity)
+                #else
+                lyricsColumn
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.opacity)
+                #endif
+            } else {
+                VStack(spacing: 20) {
+                    #if os(iOS)
+                    let hidesStillForMotion = motionCover.isReady(for: player.currentTrack)
+                    artworkView(size: artworkDim)
+                        .opacity(hidesStillForMotion ? 0 : 1)
+                        .animation(.easeInOut(duration: 0.45), value: hidesStillForMotion)
+                    #else
+                    artworkView(size: artworkDim)
+                    #endif
+                    trackMetaView
+                    MiniLyricsView {
+                        withAnimation(AppAnimation.standard) {
+                            showLyricsOnMobile = true
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .transition(.opacity)
+            }
+            VStack(spacing: 12) {
+                NowPlayingScrubber()
+                    .padding(.horizontal, 24)
+                controls()
+            }
+            .padding(.bottom, 24)
+        }
+        .padding(.horizontal, 16)
+    }
+
+    #if os(iOS)
+    private func immersiveCompactLayout(size: CGSize) -> some View {
+        let artworkDimension = min(size.width - 72, size.height * 0.36, 296)
+        let showsExpandedArtwork = !showLyricsOnMobile
+        let motionReady = motionCover.isReady(for: player.currentTrack)
+        let showsMotionArtwork = showsExpandedArtwork && motionReady
+        let transitionCurve = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.42)
+
+        return VStack(spacing: 0) {
+            Color.clear.frame(
+                height: NowPlayingPresentationMetrics.immersiveHeaderTopInset
+            )
+
+            CompactTrackHeader(
+                showsExpandedArtwork: showsExpandedArtwork,
+                onOpenDestination: onOpenDestination,
+                onTapArtwork: collapseImmersiveArtwork,
+                onOpenSoundEffects: { showSoundEffects = true },
+                onToggleVolume: { showsVolumeControl.toggle() }
+            )
+            .opacity(showsMotionArtwork ? 0 : 1)
+            .frame(height: showsMotionArtwork ? 0 : nil)
+            .clipped()
+            .allowsHitTesting(!showsMotionArtwork)
+            .accessibilityHidden(showsMotionArtwork)
+            .padding(.bottom, showsMotionArtwork ? 0 : 14)
+
+            ZStack {
+                immersiveArtworkContent(
+                    artworkDimension: artworkDimension,
+                    showsMotionArtwork: showsMotionArtwork
+                )
+                    .opacity(showsExpandedArtwork ? 1 : 0)
+                    .allowsHitTesting(showsExpandedArtwork)
+                    .accessibilityHidden(!showsExpandedArtwork)
+
+                NowPlayingLyricsPager(isShown: showLyricsOnMobile, horizontalInset: 32, suppressLyricsTapUntil: $suppressLyricsTapUntil) {
+                    IOSImmersiveLyricsColumn(isVisible: showLyricsOnMobile)
+                        .contentShape(Rectangle())
+                        .onTapGesture { handleImmersiveLyricsTap() }
+                        // 歌词是 ScrollView，轻点常常被判成滚动准备而丢掉；收起态下
+                        // 再并行挂一次点按，只负责把操控栏叫回来。
+                        .simultaneousGesture(
+                            TapGesture().onEnded {
+                                guard transportCollapsed, settings.hideTransportWhilePlaying else { return }
+                                registerControlsActivity()
+                            }
+                        )
+                        // 收起态：向下拨（回看前面的词）才把操控栏叫回来；
+                        // 向上拨是往后面的词看，属于看歌词本身，不打断。
+                        .simultaneousGesture(
+                            DragGesture(minimumDistance: 12).onEnded { value in
+                                guard transportCollapsed, settings.hideTransportWhilePlaying else { return }
+                                let dy = value.translation.height
+                                guard dy > 12, abs(dy) > abs(value.translation.width) else { return }
+                                registerControlsActivity()
+                            }
+                        )
+                }
+                .offset(y: showLyricsOnMobile || !motionReady ? 0 : 14)
+                .opacity(showLyricsOnMobile ? 1 : 0)
+                .allowsHitTesting(showLyricsOnMobile)
+                .accessibilityHidden(!showLyricsOnMobile)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if showsMotionArtwork {
+                CompactTrackHeader(
+                    showsExpandedArtwork: true,
+                    onOpenDestination: onOpenDestination,
+                    onOpenSoundEffects: { showSoundEffects = true },
+                    onToggleVolume: { showsVolumeControl.toggle() },
+                    hidesArtworkSlot: true
+                )
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+                .transition(.opacity.combined(with: .offset(y: 10)))
+            }
+
+            immersiveControls
+        }
+        .animation(transitionCurve, value: showsMotionArtwork)
+        .frame(width: max(size.width - 64, 0))
+        .padding(.horizontal, 32)
+        .overlayPreferenceValue(ImmersiveArtworkFramePreferenceKey.self) { frames in
+            GeometryReader { proxy in
+                if let compactAnchor = frames[.compact],
+                   let expandedAnchor = frames[.expanded] {
+                    let compactFrame = proxy[compactAnchor]
+                    let expandedFrame = proxy[expandedAnchor]
+                    let usesExpandedFrame = showsExpandedArtwork && !motionReady
+                    let targetFrame = usesExpandedFrame ? expandedFrame : compactFrame
+                    let targetCenterX = usesExpandedFrame
+                        ? size.width / 2
+                        : compactFrame.midX
+
+                    immersiveArtworkSurface(isExpanded: usesExpandedFrame)
+                        .frame(width: targetFrame.width, height: targetFrame.height)
+                        .position(x: targetCenterX, y: targetFrame.midY)
+                        .opacity(showsExpandedArtwork && motionReady ? 0 : 1)
+                        .animation(transitionCurve, value: showsExpandedArtwork && motionReady)
+                        .accessibilityIdentifier("immersiveArtwork")
+                }
+            }
+            .allowsHitTesting(false)
+        }
+    }
+
+    /// The volume panel, above the button that opened it, over a clear
+    /// catcher that covers the page: a tap anywhere else only closes it.
+    @ViewBuilder
+    private func volumeLayer(buttonAnchor: Anchor<CGRect>?) -> some View {
+        if let buttonAnchor {
+            GeometryReader { proxy in
+                let button = proxy[buttonAnchor]
+                ZStack(alignment: .topLeading) {
+                    if showsVolumeControl {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .ignoresSafeArea()
+                            .onTapGesture(perform: closeVolumeControl)
+                            .accessibilityHidden(true)
+                    }
+
+                    Color.clear
+                        .frame(width: button.width, height: button.height)
+                        .overlay(alignment: .bottom) {
+                            if showsVolumeControl {
+                                CompactVolumePopover()
+                                    .offset(y: -button.height)
+                                    .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .bottom)))
+                            }
+                        }
+                        .position(x: button.midX, y: button.midY)
+                }
+            }
+        }
+    }
+
+    private func closeVolumeControl() {
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            showsVolumeControl = false
+        }
+    }
+
+    private var immersiveControls: some View {
+        collapsingControls {
+            immersiveControlsContent
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+        }
+        .accessibilityIdentifier("immersiveControls")
+        // 收起后这一片空白仍然能点：一碰就展开，并重新开始计时。
+        .contentShape(Rectangle())
+        .simultaneousGesture(TapGesture().onEnded { registerControlsActivity() })
+        .task(id: controlsActivityGeneration) {
+            guard settings.hideTransportWhilePlaying, player.isPlaying, showLyricsOnMobile,
+                  !transportCollapsed else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard !Task.isCancelled, showLyricsOnMobile, player.isPlaying else { return }
+            withAnimation(controlsAnimation) { transportCollapsed = true }
+        }
+        .onChange(of: player.isPlaying) { _ in registerControlsActivity() }
+        .onChange(of: player.currentTrack?.id) { _ in restartControlsIdleTimer() }
+        .onChange(of: showLyricsOnMobile) { shown in
+            if shown { restartControlsIdleTimer() } else { registerControlsActivity() }
+        }
+        .onChange(of: settings.hideTransportWhilePlaying) { on in
+            if on { restartControlsIdleTimer() } else { registerControlsActivity() }
+        }
+        #if os(iOS)
+        .sheet(item: $bottomCommentsTrack) { track in
+            SongCommentsView(track: track)
+        }
+        #endif
+    }
+
+    private var immersiveControlsContent: some View {
+        VStack(spacing: 17) {
+            NowPlayingScrubber()
+            CompactTransportControls()
+            CompactSecondaryControls(
+                showsVolumeControl: $showsVolumeControl,
+                showsLyrics: showLyricsOnMobile,
+                showsQueue: showQueueOnMobile,
+                onToggleLyrics: toggleImmersiveLyrics,
+                onToggleQueue: toggleImmersiveQueue,
+                onOpenComments: { bottomCommentsTrack = player.currentTrack },
+                onOpenSoundEffects: { showSoundEffects = true }
+            )
+        }
+    }
+
+    /// 歌词页自然播放时收起的整块操控区：进度、播放键、音量、底栏一起藏起来，
+    /// 高度收到 0，歌词铺到底；点歌词或空白又把它带回来。
+    private func collapsingControls<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .frame(height: transportCollapsed ? 0 : nil)
+            .opacity(transportCollapsed ? 0 : 1)
+            .clipped()
+            .allowsHitTesting(!transportCollapsed)
+            .accessibilityHidden(transportCollapsed)
+            // 收起后整块高度是 0，外层 `contentShape` 的命中区也跟着变成 0，
+            // 手指落在原来操控栏的位置时什么都没接住。这里补一条从
+            // 这块 0 高度视图向上溢出的透明把手：不占布局、不进歌词的滚动视图，
+            // 点一下或上滑就能把操控栏叫回来。
+            .overlay(alignment: .bottom) {
+                if transportCollapsed {
+                    collapsedControlsHandle
+                }
+            }
+    }
+
+    /// 收起态露出的一条透明把手，只负责把操控栏叫回来。
+    private var collapsedControlsHandle: some View {
+        Color.clear
+            .frame(height: Self.collapsedControlsHandleHeight)
+            .contentShape(Rectangle())
+            .onTapGesture { registerControlsActivity() }
+            .gesture(
+                DragGesture(minimumDistance: 12).onEnded { value in
+                    // 只认下滑：上滑留给歌词自己滚，横滑留给翻到评论页。
+                    guard value.translation.height > 12,
+                          abs(value.translation.height) > abs(value.translation.width) else { return }
+                    registerControlsActivity()
+                }
+            )
+            .accessibilityIdentifier("collapsedControlsHandle")
+            .accessibilityLabel("显示播放控制")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { registerControlsActivity() }
+    }
+
+    /// 收起态把手上探进歌词区的高度。
+    private static let collapsedControlsHandleHeight: CGFloat = 64
+
+    /// 点歌词：收起状态下先把操控区拿回来，展开状态下才回封面。
+    private func handleImmersiveLyricsTap() {
+        guard Date() >= suppressLyricsTapUntil else { return }
+        if transportCollapsed && settings.hideTransportWhilePlaying {
+            registerControlsActivity()
+            return
+        }
+        withAnimation(ImmersiveArtworkTransition.animation) {
+            showLyricsOnMobile = false
+        }
+    }
+
+    /// 有操作：立刻展开，并重新开始 3 秒计时。
+    private func registerControlsActivity() {
+        controlsActivityGeneration &+= 1
+        guard transportCollapsed else { return }
+        withAnimation(controlsAnimation) { transportCollapsed = false }
+    }
+
+    /// 操控区收起/展开的高度动画。用和歌词归中同一条缓出曲线，两端观感一致，
+    /// 也不会像 spring 那样把高度顶出一点再回弹。
+    private var controlsAnimation: Animation {
+        .timingCurve(0.22, 1, 0.36, 1, duration: 0.34)
+    }
+
+    /// 只重启计时，不把已经收起来的那排拉回来（切歌、进歌词页时用）。
+    private func restartControlsIdleTimer() {
+        controlsActivityGeneration &+= 1
+    }
+
+    private func immersiveArtworkContent(artworkDimension: CGFloat, showsMotionArtwork: Bool = false) -> some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 8)
+            Color.clear
+                .frame(width: artworkDimension, height: artworkDimension)
+                .anchorPreference(
+                    key: ImmersiveArtworkFramePreferenceKey.self,
+                    value: .bounds
+                ) { [.expanded: $0] }
+            if showsMotionArtwork {
+                Spacer(minLength: 0)
+                MiniLyricsView(
+                    isVisible: !showLyricsOnMobile,
+                    onOpen: showImmersiveLyrics
+                )
+                .frame(maxWidth: .infinity, maxHeight: 96)
+            } else {
+                if !showsMotionArtwork, motionCoverEnabled, case .downloading(let fraction) = motionCover.loadProgress {
+                    motionCoverProgressView(fraction, maxWidth: min(artworkDimension, 220))
+                        .padding(.top, 10)
+                        .transition(.opacity)
+                } else {
+                    Color.clear.frame(height: 14)
+                }
+                Spacer(minLength: 8)
+                MiniLyricsView(
+                    isVisible: !showLyricsOnMobile,
+                    onOpen: showImmersiveLyrics
+                )
+                .frame(height: 96)
+                .frame(maxWidth: .infinity)
+                Spacer(minLength: 8)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func motionCoverProgressView(_ fraction: Double, maxWidth: CGFloat) -> some View {
+        let clamped = min(max(fraction, 0), 1)
+        HStack(spacing: 8) {
+            ProgressView(value: clamped, total: 1)
+                .progressViewStyle(.linear)
+                .tint(.white.opacity(0.9))
+                .frame(width: min(max(maxWidth - 88, 72), 132))
+            Text("动态封面 \(Int((clamped * 100).rounded()))%")
+                .font(.system(size: 11, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.78))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.white.opacity(0.1), in: Capsule())
+    }
+
+    private func immersiveArtworkSurface(isExpanded: Bool) -> some View {
+        Group {
+            if let artworkImage {
+                Image(platformImage: artworkImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Rectangle()
+                    .fill(.white.opacity(isExpanded ? 0.06 : 0.1))
+                    .overlay {
+                        Image(systemName: "music.note")
+                            .font(.system(size: isExpanded ? 48 : 18, weight: .light))
+                            .foregroundStyle(.white.opacity(isExpanded ? 0.3 : 0.45))
+                    }
+            }
+        }
+        .clipShape(
+            RoundedRectangle(
+                cornerRadius: isExpanded ? 18 : 12,
+                style: .continuous
+            )
+        )
+        .scaleEffect(isExpanded && !player.isPlaying ? 0.85 : 1.0)
+        .animation(.spring(response: 0.42, dampingFraction: 0.78), value: player.isPlaying)
+        .shadow(
+            color: .black.opacity(isExpanded ? 0.45 : 0.22),
+            radius: isExpanded ? 36 : 10,
+            y: isExpanded ? 18 : 4
+        )
+    }
+
+    private func toggleImmersiveLyrics() {
+        withAnimation(ImmersiveArtworkTransition.animation) { showLyricsOnMobile.toggle() }
+    }
+
+    private func showImmersiveLyrics() {
+        withAnimation(ImmersiveArtworkTransition.animation) { showLyricsOnMobile = true }
+    }
+
+    private func collapseImmersiveArtwork() {
+        guard showLyricsOnMobile else { return }
+        withAnimation(ImmersiveArtworkTransition.animation) { showLyricsOnMobile = false }
+    }
+
+    private func toggleImmersiveQueue() {
+        showQueueOnMobile = true
+    }
+
+    private func minimalCompactLayout(size: CGSize) -> some View {
+        let contentWidth = max(size.width - 64, 0)
+        let artworkDimension = min(contentWidth, size.height * 0.52, 378)
+
+        return VStack(spacing: 0) {
+            ZStack(alignment: .top) {
+                Color.clear
+                MinimalTrackInfoRow(
+                    onOpenDestination: onOpenDestination,
+                    onOpenSoundEffects: { showSoundEffects = true },
+                    metadataOnly: true
+                )
+                    .padding(.top, NowPlayingPresentationMetrics.immersiveHeaderTopInset)
+                    .opacity(showLyricsOnMobile ? 1 : 0)
+                    .accessibilityHidden(!showLyricsOnMobile)
+            }
+            .frame(height: 90)
+
+            ZStack(alignment: .top) {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: toggleMinimalLyrics)
+
+                artworkView(size: artworkDimension)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: toggleMinimalLyrics)
+                    .accessibilityIdentifier("immersiveArtwork")
+                    .accessibilityLabel("显示歌词")
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { toggleMinimalLyrics() }
+                    .opacity(showLyricsOnMobile || motionCover.isReady(for: player.currentTrack) ? 0 : 1)
+                    .allowsHitTesting(!showLyricsOnMobile)
+
+                NowPlayingLyricsPager(isShown: showLyricsOnMobile, horizontalInset: 32, suppressLyricsTapUntil: $suppressLyricsTapUntil) {
+                    IOSMinimalLyricsColumn {
+                        showLyricsOnMobile = false
+                    }
+                }
+                .opacity(showLyricsOnMobile ? 1 : 0)
+                .allowsHitTesting(showLyricsOnMobile)
+                .accessibilityHidden(!showLyricsOnMobile)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .simultaneousGesture(
+                minimalDismissGesture,
+                including: showLyricsOnMobile ? .none : .all
+            )
+            .padding(.bottom, 20)
+
+            minimalControls
+        }
+        .frame(width: contentWidth)
+        .padding(.horizontal, 32)
+        .padding(.bottom, 32)
+        .animation(.easeInOut(duration: 0.22), value: showLyricsOnMobile)
+    }
+
+    private var minimalControls: some View {
+        VStack(spacing: 22) {
+            ZStack {
+                MinimalTrackInfoRow(
+                    onOpenDestination: onOpenDestination,
+                    onOpenSoundEffects: { showSoundEffects = true }
+                )
+                    .opacity(showLyricsOnMobile ? 0 : 1)
+                    .allowsHitTesting(!showLyricsOnMobile)
+                    .accessibilityHidden(showLyricsOnMobile)
+                MinimalTrackInfoRow(
+                    onOpenDestination: onOpenDestination,
+                    onOpenSoundEffects: { showSoundEffects = true },
+                    actionsOnly: true
+                )
+                    .opacity(showLyricsOnMobile ? 1 : 0)
+                    .allowsHitTesting(showLyricsOnMobile)
+                    .accessibilityHidden(!showLyricsOnMobile)
+            }
+            .frame(height: 44)
+            NowPlayingScrubber()
+                .padding(.horizontal, 2)
+                .padding(.top, 16)
+            MinimalTransportControls(showQueue: $showQueueOnMobile)
+                .padding(.horizontal, 2)
+        }
+        .accessibilityIdentifier("immersiveControls")
+    }
+
+    private func toggleMinimalLyrics() {
+        guard showLyricsOnMobile || player.lyrics?.isEmpty == false else { return }
+        showLyricsOnMobile.toggle()
+    }
+
+    private var minimalDismissGesture: some Gesture {
+        DragGesture(minimumDistance: 3, coordinateSpace: .global)
+            .onChanged { value in
+                guard let dismissNowPlayingDragAction else { return }
+                let translation = value.translation
+                let isDownward = translation.height > 0
+                    && abs(translation.height) > abs(translation.width)
+                dismissNowPlayingDragAction.onChanged(isDownward ? translation.height : 0)
+            }
+            .onEnded { value in
+                guard let dismissNowPlayingDragAction else { return }
+                let translation = value.translation
+                let isDownward = translation.height > 0
+                    && abs(translation.height) > abs(translation.width)
+                dismissNowPlayingDragAction.onEnded(
+                    isDownward ? translation.height : 0,
+                    isDownward ? value.predictedEndTranslation.height : 0
+                )
+            }
+    }
+    #endif
+
+    // MARK: - Views
+
+    private func artworkView(
+        size: CGFloat,
+        shadowRadius: CGFloat = 36,
+        cornerRadius: CGFloat = 18
+    ) -> some View {
+        Group {
+            if settings.openAlbumOnArtworkClick,
+               let track = player.currentTrack, track.album.id > 0 || track.qqAlbumMID != nil, !track.album.name.isEmpty {
+                Button {
+                    onOpenDestination(track.albumDestination)
+                } label: {
+                    artworkSurface(size: size, shadowRadius: shadowRadius, cornerRadius: cornerRadius)
+                }
+                .buttonStyle(.plain)
+                .noFocusRing()
+                .accessibilityLabel("打开专辑：\(track.album.name)")
+            } else {
+                artworkSurface(size: size, shadowRadius: shadowRadius, cornerRadius: cornerRadius)
+            }
+        }
+    }
+
+    private func artworkSurface(
+        size: CGFloat,
+        shadowRadius: CGFloat = 36,
+        cornerRadius: CGFloat = 18
+    ) -> some View {
+        ZStack {
+            Rectangle()
+                .fill(.white.opacity(0.06))
+                .overlay(
+                    Image(systemName: "music.note")
+                        .font(.system(size: 48, weight: .light))
+                        .foregroundStyle(.white.opacity(0.3))
+                )
+            if let artworkImage {
+                Image(platformImage: artworkImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .transition(.opacity)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .shadow(color: .black.opacity(0.45), radius: shadowRadius, y: shadowRadius * 0.5)
+        .animation(.easeIn(duration: 0.25), value: artworkImage != nil)
+        .scaleEffect(player.isPlaying ? 1 : 0.87)
+        .animation(.spring(response: 0.42, dampingFraction: 0.78), value: player.isPlaying)
+    }
+
+    private var trackMetaView: some View {
+        VStack(spacing: 5) {
+            HStack(spacing: 8) {
+                MarqueeText(
+                    text: player.currentTrack?.name ?? "",
+                    fontSize: 21,
+                    fontWeight: .bold,
+                    tint: PlatformColor.white,
+                    hugsText: true
+                )
+                .frame(height: 25)
+                .layoutPriority(1)
+                if player.currentTrack?.fee == 1 {
+                    VIPBadge()
+                }
+                // 切歌过渡：一个小胶囊说明「在换」，不再把整页拆掉重建。
+                if player.isSwitchingTrack {
+                    Text("加载中")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.65))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(.white.opacity(0.12)))
+                        .transition(.opacity)
+                }
+            }
+            #if os(macOS)
+            if let track = player.currentTrack {
+                HStack {
+                    PlaybackSourceMenu()
+                    Menu {
+                    ForEach(player.availableLyricsSources(for: track)) { source in
+                        Button {
+                            player.selectLyricsSource(source, for: track)
+                        } label: {
+                            if player.lyricsSource(for: track) == source {
+                                Label(source.title, systemImage: "checkmark")
+                            } else {
+                                Text(source.title)
+                            }
+                        }
+                    }
+                } label: {
+                    Label("歌词来源", systemImage: "text.quote")
+                        .font(.caption)
+                }
+                    .menuIndicator(.hidden)
+        .fixedSize()
+                }
+            }
+            #endif
+            if let track = player.currentTrack {
+                NowPlayingTrackDestinationLinks(
+                    track: track,
+                    font: .system(size: 13.5),
+                    color: .white.opacity(0.65),
+                    scrolls: true,
+                    centerWhenFitting: true,
+                    platformFont: .systemFont(ofSize: 13.5),
+                    onOpenDestination: onOpenDestination
+                )
+            }
+        }
+        .frame(maxWidth: 400)
+    }
+
+    private func leftColumn(artworkSize: CGFloat) -> some View {
+        VStack(spacing: 26) {
+            Spacer()
+
+            if settings.nowPlayingMode == .vinyl {
+                VinylTurntableView(
+                    artworkImage: artworkImage,
+                    isPlaying: player.isPlaying,
+                    trackId: player.currentTrack?.id,
+                    size: artworkSize,
+                    onTap: {
+                        player.togglePlayPause()
+                    },
+                    onNextTrack: {
+                        player.next()
+                    },
+                    onPreviousTrack: {
+                        player.previous()
+                    }
+                )
+            } else {
+                artworkView(size: artworkSize)
+            }
+            trackMetaView
+
+            VStack(spacing: 14) {
+                NowPlayingScrubber()
+                    .frame(maxWidth: 380)
+                controls(showsSoundEffects: true)
+            }
+
+            Spacer()
+        }
+        .padding(.trailing, hasLyricsColumn ? 30 : 0)
+    }
+
+    private func controls(showsSoundEffects: Bool = false) -> some View {
+        // Equal-width slots so the row always fits the screen: fixed-size
+        // buttons in a plain HStack summed wider than a phone (≈430pt with the
+        // like button), overflowing the layout and shoving the overlays and
+        // metadata off the right edge. `maxWidth: .infinity` per control makes
+        // the row scale to any width instead.
+        HStack(spacing: 0) {
+            // The like slot stays even when the track is briefly unavailable:
+            // adding or removing it re-divides the equal-width row, which made
+            // every other control jump sideways during a track change.
+            Group {
+                if let track = player.currentTrack {
+                    let liked = account.isLiked(track)
+                    favoriteCircleButton(track: track, liked: liked, size: 15)
+                    .accessibilityLabel(liked ? "取消喜欢" : "喜欢")
+                } else {
+                    Color.clear.frame(width: 40, height: 40)
+                }
+            }
+            .frame(maxWidth: .infinity)
+
+            if player.isFMMode {
+                circleButton(icon: "trash", size: 14) {
+                    player.fmTrash()
+                }
+                .accessibilityLabel("不喜欢")
+                .frame(maxWidth: .infinity)
+            } else {
+                // All three queue orders on the one button; the cycle skips
+                // AutoMix wherever it could do nothing (AutoMix off, order
+                // off), so this row keeps its present width and its two-state
+                // behaviour there — as it does on iOS, which has no AutoMix at
+                // all. Only the three values below differ per platform.
+                circleButton(
+                    icon: queueOrderIcon, size: 14,
+                    tint: queueOrderIsActive ? Theme.accent : nil,
+                    action: cycleQueueOrder
+                )
+                .accessibilityLabel("随机播放")
+                .accessibilityAddTraits(player.shuffleEnabled ? .isSelected : [])
+                .frame(maxWidth: .infinity)
+                circleButton(icon: "backward.fill", size: 16) {
+                    player.previous()
+                }
+                .accessibilityLabel("上一首")
+                .frame(maxWidth: .infinity)
+            }
+
+            playPauseButton()
+                .frame(maxWidth: .infinity)
+
+            circleButton(icon: "forward.fill", size: 16) {
+                player.next()
+            }
+            .accessibilityLabel("下一首")
+            .frame(maxWidth: .infinity)
+
+            RoutePickerButton(diameter: 40, glyphSize: 15)
+                .frame(maxWidth: .infinity)
+
+            #if os(iOS)
+            if showsSoundEffects {
+                SoundEffectsButton(
+                    action: { showSoundEffects = true },
+                    diameter: 40,
+                    glyphSize: 15
+                )
+                .frame(maxWidth: .infinity)
+            }
+            #endif
+
+            if player.isFMMode {
+                Image(systemName: "wave.3.right.circle.fill")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .frame(width: 40, height: 40)
+                    .frame(maxWidth: .infinity)
+            } else {
+                circleButton(
+                    icon: player.repeatMode == .one ? "repeat.1" : "repeat",
+                    size: 14,
+                    tint: player.repeatMode != .off ? Theme.accent : nil
+                ) {
+                    player.cycleRepeatMode()
+                }
+                .accessibilityLabel("循环播放")
+                .accessibilityValue(repeatModeAccessibilityValue)
+                .frame(maxWidth: .infinity)
+            }
+        }
+        .accessibilityIdentifier("nowPlayingTransport")
+    }
+
+    private func playPauseButton(diameter: CGFloat = 58, glyphSize: CGFloat = 21) -> some View {
+        Button {
+            player.togglePlayPause()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(.white)
+                    .frame(width: diameter, height: diameter)
+                    .shadow(color: .black.opacity(0.3), radius: 12, y: 4)
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: glyphSize, weight: .bold))
+                    .foregroundStyle(.black.opacity(0.85))
+                    .contentTransition(.opacity)
+            }
+        }
+        .buttonStyle(.pressable)
+        .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+    }
+
+    // MARK: - Queue-order control
+
+    /// The queue-order button's three platform-dependent values. macOS cycles
+    /// `listed → shuffled → autoMix`; iOS has no AutoMix and toggles shuffle.
+
+    private var queueOrderIcon: String {
+        "shuffle"
+    }
+
+    /// Spoken state of the repeat button, which cycles three modes.
+    private var repeatModeAccessibilityValue: Text {
+        switch player.repeatMode {
+        case .off: return Text("不循环")
+        case .all: return Text("列表循环")
+        case .one: return Text("单曲循环")
+        }
+    }
+
+    private var queueOrderIsActive: Bool {
+        player.shuffleEnabled
+    }
+
+    private func cycleQueueOrder() {
+        player.toggleShuffle()
+    }
+
+    private func circleButton(icon: String, size: CGFloat,
+                              tint: Color? = nil, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: size, weight: .medium))
+                .foregroundStyle(tint ?? .white.opacity(0.8))
+                .frame(width: 40, height: 40)
+                .background(.white.opacity(0.1), in: Circle())
+        }
+        .buttonStyle(.pressable)
+    }
+
+    private func favoriteCircleButton(track: Track, liked: Bool, size: CGFloat) -> some View {
+        FavoriteAccountButton(track: track) {
+            Image(systemName: liked ? "heart.fill" : "heart")
+                .font(.system(size: size, weight: .medium))
+                .foregroundStyle(liked ? Theme.heartColor : .white.opacity(0.8))
+                .frame(width: 40, height: 40)
+                .background(.white.opacity(0.1), in: Circle())
+                .contentShape(Circle())
+        }
+    }
+
+    // MARK: - Lyrics column
+
+    @ViewBuilder
+    private var lyricsColumn: some View {
+        lyricsScroll(topInset: 200, bottomInset: 240, horizontalPadding: 24)
+    }
+
+    // MARK: - Regular right column
+
+    /// The song's comments sit beside its lyrics, one switch away, so a song
+    /// without lyrics still has a right column when it has comments.
+    private var hasRegularRightColumn: Bool {
+        hasLyricsColumn || commentsTrack != nil
+    }
+
+    private var commentsTrack: Track? {
+        guard let track = player.currentTrack,
+              SongCommentsMenuButton.isAvailable(for: track) else { return nil }
+        return track
+    }
+
+    private var regularRightColumn: some View {
+        ZStack(alignment: .top) {
+            Group {
+                if regularColumnPage == .comments, let track = commentsTrack {
+                    RegularCommentsPanel(track: track)
+                        .id(track.id)
+                        .padding(.top, 52)
+                        .transition(.opacity)
+                } else if hasLyricsColumn {
+                    lyricsColumn
+                        .transition(.opacity)
+                } else {
+                    Text("暂无歌词")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if commentsTrack != nil {
+                RegularColumnSwitch(selection: $regularColumnPage)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 24)
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: regularColumnPage)
+    }
+
+    /// The scrolling lyric list shared by the regular page and the
+    /// landscape immersive page. Insets are the space parked above and below
+    /// the lines so the active one can sit mid-viewport; the short landscape
+    /// page needs them much smaller than a full-height window does.
+    @ViewBuilder
+    private func lyricsScroll(
+        topInset: CGFloat,
+        bottomInset: CGFloat,
+        horizontalPadding: CGFloat
+    ) -> some View {
+        // 实现见 PlayerLyricsList：播放页与漫游横屏共用同一份歌词视图。
+        PlayerLyricsList(
+            topInset: topInset,
+            bottomInset: bottomInset,
+            horizontalPadding: horizontalPadding,
+            isPlayerPage: true
+        )
+    }
+
+}
+
+/// The main lyric line. Renders karaoke-style per-character highlighting from
+/// verbatim (`yrc`) timings, driven live by the player, when the line is active
+/// and verbatim data exists; otherwise a plain line.
+///
+/// Whether the line carries furigana is `LyricText`'s decision; the wipe is
+/// handed down as per-character opacity so it reads the same either way.
+private struct LyricRowTopKey: PreferenceKey {
+    static var defaultValue: [Int: CGFloat] = [:]
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+struct LyricMainText: View {
+    let line: LyricLine
+    let isActive: Bool
+    let size: CGFloat
+    let weight: Font.Weight
+    let verbatim: Bool
+    var inactiveOpacity: Double = 0.45
+    var alignment: NSTextAlignment = .left
+    var singleLine = false
+    /// 擦亮（逐字跟随）那段文字的颜色；播放器白字，漫游浅底用黑字。
+    var highlightColor: Color = .white
+    /// 流光字体给这一行算出的色带片段；有值时压过单色歌词。
+    var flow: LyricFlowSlice? = nil
+    var followsLyricsScale = true
+    var followsCustomColor = true
+
+    var isPlayerPage = true
+    @Environment(\.playerBackdropInk) private var backdropInk
+    private var whiteInk: Bool { isPlayerPage && settings.usesWhitePlayerLyrics }
+    private var solidPlayerInk: Color? {
+        guard isPlayerPage, let backdropInk else { return nil }
+        if !followsCustomColor { return backdropInk }
+        guard !settings.playerFlowInk else { return nil }
+        return whiteInk ? backdropInk : (settings.lyricInk ?? backdropInk)
+    }
+    private var flowColor: Color? { (!followsCustomColor || whiteInk) ? nil : flow?.head }
+
+    @EnvironmentObject private var player: PlayerService
+    @Environment(\.colorScheme) private var scheme
+    @EnvironmentObject private var settings: SettingsManager
+    @ObservedObject private var windowVisibility = MainWindowVisibility.shared
+
+    /// 「歌词显示」的字号倍率作用在排版尺寸上（不是 scaleEffect），行高和换行一起变化，
+    /// 长句自然折行、不溢出屏幕。
+    private var scaledSize: CGFloat { followsLyricsScale ? max(9, size * CGFloat(settings.lyricsScale)) : size }
+
+    var body: some View {
+        let _ = settings.lyricsFontName
+        if verbatim, let words = line.words, !words.isEmpty {
+            #if os(macOS)
+            if isActive {
+                KaraokeLyricLine(
+                    line: line,
+                    words: words,
+                    size: scaledSize,
+                    weight: weight,
+                    color: flowColor ?? highlightColor,
+                    alignment: alignment,
+                    playing: player.isPlaying && windowVisibility.isVisible
+                )
+            } else {
+                LyricText(
+                    line: line, size: scaledSize, weight: weight,
+                    color: solidPlayerInk?.opacity(0.28)
+                        ?? (flowColor ?? highlightColor.opacity(inactiveOpacity)),
+                    usesSettingsInk: followsCustomColor && solidPlayerInk == nil && !whiteInk && flowColor == nil, alignment: alignment
+                )
+            }
+            #else
+            TimelineView(.animation(
+                minimumInterval: 1 / 30,
+                paused: !isActive || !player.isPlaying || !windowVisibility.isVisible
+            )) { _ in
+                let alphas: [Double]? = isActive ? Self.alphas(for: line, words: words, at: player.livePlaybackTime) : nil
+                if singleLine {
+                    Text(Self.compactWipe(
+                        line.text,
+                        alphas: alphas ?? Array(repeating: isActive ? 1.0 : inactiveOpacity, count: line.text.count),
+                        color: solidPlayerInk ?? (followsCustomColor ? (flowColor ?? settings.lyricInk ?? highlightColor) : highlightColor)
+                    ))
+                    .font(LyricFont.swiftUIFont(size: scaledSize, weight: weight, rounded: false))
+                    .lineLimit(1)
+                    .multilineTextAlignment(.center)
+                } else {
+                    LyricText(
+                        line: line, size: scaledSize, weight: weight,
+                        color: solidPlayerInk?.opacity(isActive ? 1 : 0.28)
+                            ?? (flowColor ?? highlightColor.opacity(isActive ? 1 : inactiveOpacity)),
+                        usesSettingsInk: followsCustomColor && solidPlayerInk == nil && !whiteInk && flowColor == nil, alignment: alignment, alphas: alphas
+                    )
+                }
+            }
+            #endif
+        } else {
+            LyricText(
+                line: line, size: scaledSize, weight: weight,
+                color: solidPlayerInk?.opacity(isActive ? 1 : 0.28)
+                    ?? (flowColor ?? highlightColor.opacity(isActive ? 1 : inactiveOpacity)),
+                usesSettingsInk: followsCustomColor && solidPlayerInk == nil && !whiteInk && flowColor == nil, alignment: alignment
+            )
+        }
+    }
+
+    #if os(iOS)
+    // Text keeps the preview's one-line ellipsis even when the full lyric wraps.
+    private static func compactWipe(
+        _ text: String, alphas: [Double], color: Color = .white
+    ) -> AttributedString {
+        var result = AttributedString()
+        for (index, character) in text.enumerated() {
+            var fragment = AttributedString(String(character))
+            fragment.foregroundColor = color.opacity(index < alphas.count ? alphas[index] : 1)
+            result.append(fragment)
+        }
+        return result
+    }
+    #endif
+
+    /// One opacity per character of `line.text`: sung characters are bright,
+    /// the current one fades in, unsung stay dim. A word's time is shared by
+    /// its letters; punctuation and spaces take none and light up with the
+    /// character before them (or the first one, when they open the line).
+    static func alphas(for line: LyricLine, words: [LyricWord], at time: TimeInterval) -> [Double] {
+        let unsung = 0.28
+        var out: [Double] = []
+        for word in words {
+            let chars = Array(word.text)
+            guard !chars.isEmpty else { continue }
+            let letters = chars.indices.filter { chars[$0].isLetter || chars[$0].isNumber }
+            let slots = letters.isEmpty ? Array(chars.indices) : letters
+            // A token the service timed at nothing still ramps, over 50 ms.
+            let per = max(word.duration, 0.05) / Double(slots.count)
+            var lit: [Int: Double] = [:]
+            for (slot, index) in slots.enumerated() {
+                let frac = min(max((time - (word.start + per * Double(slot))) / per, 0), 1)
+                lit[index] = unsung + (1 - unsung) * frac
+            }
+            let opening = lit[slots[0]] ?? unsung
+            for index in chars.indices {
+                out.append(lit[index] ?? out.last ?? opening)
+            }
+        }
+        // The words' text joined is the line's text; should they ever differ,
+        // keep one opacity per character of the line.
+        let joined = words.map(\.text).joined()
+        guard joined.count != line.text.count else { return out }
+        let leading = joined.count - joined.drop(while: \.isWhitespace).count
+        return Array(out.dropFirst(leading).prefix(line.text.count))
+    }
+}
+
+#if os(iOS)
+private struct IOSImmersiveLyricsColumn: View {
+    @Environment(\.playerBackdropInk) private var backdropInk
+    @Environment(\.isLyricsTapSuppressed) private var isLyricsTapSuppressed
+    private var annotationInk: Color {
+        #if os(iOS)
+        if let backdropInk, !settings.playerFlowInk {
+            return settings.usesWhitePlayerLyrics ? backdropInk : (settings.lyricInk ?? backdropInk)
+        }
+        #endif
+        return .white
+    }
+    var isVisible = true
+
+    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
+    @EnvironmentObject private var settings: SettingsManager
+
+    @State private var activeIndex: Int?
+    @State private var isUserScrolling = false
+    /// 可视区高度变化后的归中任务，连续变化时只保留最后一次。
+    @State private var recenterTask: Task<Void, Never>?
+    /// 流光字体要用：每一行在屏幕上的位置 + 歌词可视区的高度。
+    @State private var rowTops: [Int: CGFloat] = [:]
+    @State private var viewportTop: CGFloat = 0
+    @State private var viewportHeight: CGFloat = 1
+
+    var body: some View {
+        Group {
+            if let lyrics = player.lyrics, !lyrics.isEmpty {
+                ScrollViewReader { proxy in
+                    GeometryReader { viewport in
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: 22) {
+                            Color.clear.frame(height: 72)
+                            ForEach(lyrics.lines) { line in
+                                lyricLine(
+                                    line,
+                                    isActive: line.id == activeIndex,
+                                    flow: settings.playerFlowInk ? flowSlice(for: line.id) : nil
+                                )
+                                .id(line.id)
+                                .background(GeometryReader { geo in
+                                    Color.clear.preference(key: LyricRowTopKey.self,
+                                                           value: [line.id: geo.frame(in: .global).minY])
+                                })
+                            }
+                            Color.clear.frame(height: 96)
+                        }
+                        .padding(.horizontal, 4)
+                    }
+                    .onPreferenceChange(LyricRowTopKey.self) { tops in rowTops = tops }
+                    .onAppear {
+                        viewportTop = viewport.frame(in: .global).minY
+                        viewportHeight = max(1, viewport.size.height)
+                    }
+                    .onChange(of: viewport.size.height) { height in
+                        viewportTop = viewport.frame(in: .global).minY
+                        viewportHeight = max(1, height)
+                        // 操控区收起/展开会让可视区变高变矮，当前行跟着偏出中心；
+                        // 等高度动画走完再按同一条曲线归中一次，中间不逐帧追。
+                        recenterTask?.cancel()
+                        recenterTask = Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(360))
+                            guard !Task.isCancelled, !isUserScrolling, let activeIndex else { return }
+                            withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.38)) {
+                                proxy.scrollTo(activeIndex, anchor: .center)
+                            }
+                        }
+                    }
+                    .mask(edgeMask)
+                    .accessibilityIdentifier("syncedLyricsScroll")
+                    .onChange(of: lyricsCursor.activeIndex) { index in
+                        guard index != activeIndex else { return }
+                        activeIndex = index
+                        guard !isUserScrolling, let index else { return }
+                        withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.38)) {
+                            proxy.scrollTo(index, anchor: .center)
+                        }
+                    }
+                    .onAppear {
+                        adoptCursor(proxy: proxy)
+                    }
+                    .onChange(of: player.currentTrack?.id) { _ in
+                        activeIndex = nil
+                    }
+                    .lyricsScrollTracking(isUserScrolling: $isUserScrolling) {
+                        guard let activeIndex else { return }
+                        withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) {
+                            proxy.scrollTo(activeIndex, anchor: .center)
+                        }
+                    }
+                    }
+                    
+                }
+            } else if player.lyrics?.isInstrumental == true {
+                VStack(spacing: 10) {
+                    Image(systemName: "music.quarternote.3")
+                        .font(.system(size: 36, weight: .light))
+                        .foregroundStyle(.white.opacity(0.4))
+                    Text("纯音乐，请欣赏")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.6))
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if player.isLoadingLyrics {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(.white)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Text("暂无歌词")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.white.opacity(0.55))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .environment(\.dynamicTypeSize, .large)
+    }
+
+
+    /// Jump straight to the line the song is on. Used when the view appears,
+    /// where waiting for the next line change would leave the lyrics parked at
+    /// the top. Scrolling is deferred a turn: the list has not laid out yet
+    /// while `onAppear` runs, and `scrollTo` on an unlaid list does nothing.
+    private func adoptCursor(proxy: ScrollViewProxy) {
+        let index = lyricsCursor.activeIndex
+        activeIndex = index
+        guard let index else { return }
+        DispatchQueue.main.async {
+            withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) {
+                proxy.scrollTo(index, anchor: .center)
+            }
+        }
+    }
+
+    private var edgeMask: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black, location: 0.12),
+                .init(color: .black, location: 0.85),
+                .init(color: .clear, location: 1),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    /// 只按「此刻看得见的那几句」铺色：第一句取起始色、最后一句取末尾色。
+    /// 整屏线性铺开时色差被拉平，这里改成按可见行的序号走，中段才真正融到一起。
+    private func flowSlice(for id: Int) -> LyricFlowSlice {
+        let visible = rowTops
+            .filter { $0.value >= viewportTop - 8 && $0.value <= viewportTop + viewportHeight }
+            .keys.sorted()
+        guard visible.count > 1, let index = visible.firstIndex(of: id) else {
+            return settings.flowRamp.slice(at: visible.isEmpty || id == visible.first ? 0 : 1)
+        }
+        return settings.flowRamp.slice(at: Double(index) / Double(visible.count - 1))
+    }
+
+    private func lyricLine(_ line: LyricLine, isActive: Bool, flow: LyricFlowSlice? = nil) -> some View {
+        Button {
+            guard !isLyricsTapSuppressed() else { return }
+            player.seek(to: line.time)
+        } label: {
+            VStack(alignment: settings.lyricsAlignment.frameAlignment.horizontal, spacing: 5) {
+                if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
+                    Text(romaji)
+                        .font(.system(size: isActive ? 15 : 13, weight: .medium))
+                        .foregroundStyle(annotationInk.opacity(isActive ? 0.75 : 0.4))
+                }
+
+                LyricMainText(
+                    line: line,
+                    isActive: isActive,
+                    // 以高亮时的实际宽度换行，非当前行只缩小，避免长句放大后超出边界。
+                    size: 22 * 1.12,
+                    weight: isActive ? .bold : .semibold,
+                    verbatim: isVisible && settings.verbatimLyrics,
+                    alignment: settings.lyricsAlignment.nsTextAlignment,
+                    flow: flow
+                )
+
+                if settings.showLyricsTranslation, let translation = line.translation {
+                    Text(translation)
+                        .font(.system(size: isActive ? 16 : 14, weight: .medium))
+                        .foregroundStyle(annotationInk.opacity(isActive ? 0.75 : 0.4))
+                }
+            }
+            .multilineTextAlignment(settings.lyricsAlignment.textAlignment)
+            .frame(maxWidth: .infinity, alignment: settings.lyricsAlignment.frameAlignment)
+            .contentShape(Rectangle())
+            .opacity(settings.playerFlowInk && !isActive && !isUserScrolling ? 0.78 : 1)
+            .fixedSize(horizontal: false, vertical: true)
+            .scaleEffect(isActive ? 1.0 : 1.0 / 1.12, anchor: settings.lyricsAlignment.scaleAnchor)
+        }
+        .buttonStyle(.plain)
+        .animation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.36), value: isActive)
+        .animation(.easeOut(duration: 0.25), value: isUserScrolling)
+    }
+}
+
+// MARK: - Compact now-playing sections
+
+private enum ImmersiveArtworkTransition {
+    /// A time-based ease-out curve stays fluid at the display's native refresh rate.
+    static let animation = Animation.timingCurve(
+        0.16,
+        1,
+        0.3,
+        1,
+        duration: 0.42
+    )
+    static let compactArtworkDimension: CGFloat = 62
+    static let compactHeaderSpacing: CGFloat = 13
+    static let expandedMetadataOffset = -(
+        compactArtworkDimension + compactHeaderSpacing
+    )
+}
+
+private enum ImmersiveArtworkFrame: Hashable {
+    case compact
+    case expanded
+}
+
+private struct ImmersiveArtworkFramePreferenceKey: PreferenceKey {
+    static var defaultValue: [ImmersiveArtworkFrame: Anchor<CGRect>] = [:]
+
+    static func reduce(
+        value: inout [ImmersiveArtworkFrame: Anchor<CGRect>],
+        nextValue: () -> [ImmersiveArtworkFrame: Anchor<CGRect>]
+    ) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+private struct CompactTrackHeader: View {
+    @AppStorage("player.artworkFlow") private var artworkFlow = true
+    @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
+    @State private var showAddToPlaylist = false
+    @State private var commentsTrack: Track?
+    @State private var showLyricSize = false
+
+    let showsExpandedArtwork: Bool
+    let onOpenDestination: (Destination) -> Void
+    /// Tap handler for the compact cover (used to collapse lyrics back to
+    /// artwork). The real image floats above this placeholder with hit-testing
+    /// disabled, so taps land here.
+    var onTapArtwork: (() -> Void)? = nil
+    /// 音效与音量的入口从底部按钮搬到了右上角菜单，由页面注入。
+    var onOpenSoundEffects: (() -> Void)? = nil
+    var onToggleVolume: (() -> Void)? = nil
+    var hidesArtworkSlot: Bool = false
+
+    private var currentPlayModeTitle: String {
+        if player.repeatMode == .one { return "单曲循环" }
+        return player.shuffleEnabled ? "随机播放" : "列表循环"
+    }
+
+    private var currentPlayModeIcon: String {
+        if player.repeatMode == .one { return "repeat.1" }
+        return player.shuffleEnabled ? "shuffle" : "repeat"
+    }
+
+    var body: some View {
+        HStack(spacing: hidesArtworkSlot ? 0 : ImmersiveArtworkTransition.compactHeaderSpacing) {
+            if !hidesArtworkSlot {
+                Color.clear
+                    .frame(
+                        width: ImmersiveArtworkTransition.compactArtworkDimension,
+                        height: ImmersiveArtworkTransition.compactArtworkDimension
+                    )
+                    .anchorPreference(
+                        key: ImmersiveArtworkFramePreferenceKey.self,
+                        value: .bounds
+                    ) { [.compact: $0] }
+                    .contentShape(Rectangle())
+                    .onTapGesture { onTapArtwork?() }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(player.currentTrack?.name ?? "")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    if player.currentTrack?.fee == 1 {
+                        VIPBadge()
+                    }
+                }
+                if let track = player.currentTrack {
+                    NowPlayingTrackDestinationLinks(
+                        track: track,
+                        font: .subheadline,
+                        color: .white.opacity(0.62),
+                        onOpenDestination: onOpenDestination
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .offset(
+                x: showsExpandedArtwork && !hidesArtworkSlot
+                    ? ImmersiveArtworkTransition.expandedMetadataOffset
+                    : 0
+            )
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("immersiveTrackMetadata")
+
+            if let track = player.currentTrack {
+                let liked = account.isLiked(track)
+                HStack(spacing: 0) {
+                    FavoriteAccountButton(track: track) {
+                        Image(systemName: liked ? "heart.fill" : "heart")
+                            .font(.system(size: 21, weight: .medium))
+                            .foregroundStyle(liked ? Theme.heartColor : .white.opacity(0.88))
+                            .frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel(liked ? "取消收藏" : "收藏")
+                    .accessibilityIdentifier("immersiveFavoriteButton")
+
+                    Menu {
+                        SongCommentsMenuButton(track: track, showsIcons: true) {
+                            commentsTrack = track
+                        }
+                        #if os(iOS)
+                        PlaybackSourceMenu()
+                        #endif
+                        Menu {
+                            ForEach(player.availableLyricsSources(for: track)) { source in
+                                Button {
+                                    player.selectLyricsSource(source, for: track)
+                                } label: {
+                                    if player.lyricsSource(for: track) == source {
+                                        Label(source.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(source.title)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("歌词来源", systemImage: "text.quote")
+                        }
+                        Divider()
+                        Button {
+                            showLyricSize = true
+                        } label: {
+                            Label("歌词显示", systemImage: "textformat.size")
+                        }
+                        Toggle(isOn: $artworkFlow) {
+                            Label("背景流光", systemImage: "sparkles")
+                        }
+                        Toggle(isOn: $settings.hideTransportWhilePlaying) {
+                            Label("播放时收起操控栏", systemImage: "rectangle.compress.vertical")
+                        }
+                        TrackDownloadActions(track: track, showsIcons: true)
+                        Divider()
+                        Button {
+                            player.addToPlayNext(track)
+                        } label: {
+                            Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+                        }
+
+                        Button {
+                            showAddToPlaylist = true
+                        } label: {
+                            Label("加入歌单…", systemImage: "music.note.list")
+                        }
+
+                        Divider()
+
+                        #if os(iOS)
+                        if let onOpenSoundEffects {
+                            Button {
+                                onOpenSoundEffects()
+                            } label: {
+                                Label("音效", systemImage: "waveform")
+                            }
+                        }
+
+                        Menu {
+                            Button {
+                                player.applyPlaybackMode(.shuffle)
+                            } label: {
+                                if player.repeatMode != .one && player.shuffleEnabled {
+                                    Label("随机播放", systemImage: "checkmark")
+                                } else {
+                                    Label("随机播放", systemImage: "shuffle")
+                                }
+                            }
+
+                            Button {
+                                player.applyPlaybackMode(.loopAll)
+                            } label: {
+                                if player.repeatMode != .one && !player.shuffleEnabled {
+                                    Label("列表循环", systemImage: "checkmark")
+                                } else {
+                                    Label("列表循环", systemImage: "repeat")
+                                }
+                            }
+
+                            Button {
+                                player.applyPlaybackMode(.loopOne)
+                            } label: {
+                                if player.repeatMode == .one {
+                                    Label("单曲循环", systemImage: "checkmark")
+                                } else {
+                                    Label("单曲循环", systemImage: "repeat.1")
+                                }
+                            }
+                        } label: {
+                            Label(currentPlayModeTitle, systemImage: currentPlayModeIcon)
+                        }
+
+                        TrackBlacklistMenu(track: track, showsIcons: true)
+                        SleepTimerMenu(player: player)
+
+                        Divider()
+                        #endif
+
+                        Button {
+                            Platform.copyToPasteboard(
+                                string: Upstream.songPageURL(id: track.id)?.absoluteString ?? ""
+                            )
+                            ToastCenter.shared.show(String(localized: "链接已复制"))
+                        } label: {
+                            Label("复制链接", systemImage: "link")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 21, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.88))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    #if os(iOS)
+                    // Let the native menu animate from a stable source frame.
+                    .buttonStyle(.plain)
+                    #else
+                    .buttonStyle(.pressable)
+                    #endif
+                    .accessibilityLabel("更多操作")
+                    .accessibilityIdentifier("immersiveMoreMenu")
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .addToPlaylistPicker(isPresented: $showAddToPlaylist) {
+            player.currentTrack.map { AddToPlaylistSheet(track: $0) }
+        }
+        .sheet(isPresented: $showLyricSize) {
+            LyricSizeSheet()
+        }
+        .sheet(item: $commentsTrack) { track in
+            SongCommentsView(track: track)
+        }
+    }
+}
+
+private struct CompactTransportControls: View {
+    @EnvironmentObject private var player: PlayerService
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button(action: player.isFMMode ? player.fmTrash : player.previous) {
+                Image(systemName: player.isFMMode ? "trash" : "backward.fill")
+                    .font(.system(size: 25, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 58)
+            }
+            .accessibilityLabel(player.isFMMode ? "不喜欢" : "上一首")
+
+            Button(action: player.togglePlayPause) {
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 36, weight: .bold))
+                    .contentTransition(.opacity)
+                    .frame(maxWidth: .infinity, minHeight: 64)
+            }
+            .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+
+            Button(action: player.next) {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 25, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 58)
+            }
+            .accessibilityLabel("下一首")
+        }
+        .foregroundStyle(.white)
+        .buttonStyle(.pressable)
+    }
+}
+
+#if os(iOS)
+private struct CompactVolumePopover: View {
+    @EnvironmentObject private var player: PlayerService
+    @State private var isDragging = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "speaker.wave.3.fill")
+                .font(.system(size: 16, weight: .medium))
+
+            GeometryReader { geo in
+                let height = geo.size.height
+                let fraction = min(max(CGFloat(player.volume), 0), 1)
+                ZStack(alignment: .bottom) {
+                    Capsule().fill(.white.opacity(0.22))
+                    Capsule().fill(.white.opacity(0.82))
+                        .frame(height: height * fraction)
+                }
+                .frame(width: isDragging ? 12 : 8)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            isDragging = true
+                            updateVolume(at: value.location.y, height: height)
+                        }
+                        .onEnded { value in
+                            updateVolume(at: value.location.y, height: height)
+                            isDragging = false
+                        }
+                )
+                .animation(.spring(response: 0.24, dampingFraction: 0.82), value: isDragging)
+            }
+            .frame(width: 32, height: 132)
+            .accessibilityElement()
+            .accessibilityLabel("音量")
+            .accessibilityValue("\(Int((player.volume * 100).rounded()))%")
+            .accessibilityAdjustableAction(adjustVolume)
+
+            Image(systemName: player.volume == 0 ? "speaker.slash.fill" : "speaker.fill")
+                .font(.system(size: 14, weight: .medium))
+        }
+        .foregroundStyle(.white.opacity(0.85))
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(alignment: .bottom) {
+            Triangle()
+                .fill(.white.opacity(0.18))
+                .frame(width: 16, height: 8)
+                .offset(y: 8)
+        }
+    }
+
+    private func updateVolume(at location: CGFloat, height: CGFloat) {
+        guard height > 0 else { return }
+        player.volume = Float(min(max(1 - location / height, 0), 1))
+    }
+
+    private func adjustVolume(_ direction: AccessibilityAdjustmentDirection) {
+        let step: Float = 0.05
+        switch direction {
+        case .increment:
+            player.volume = min(player.volume + step, 1)
+        case .decrement:
+            player.volume = max(player.volume - step, 0)
+        @unknown default:
+            break
+        }
+    }
+}
+
+private struct CompactVolumeButtonAnchorKey: PreferenceKey {
+    static var defaultValue: Anchor<CGRect>? = nil
+
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = value ?? nextValue()
+    }
+}
+
+private struct CompactSecondaryControls: View {
+    @Environment(\.playerBackdropInk) private var backdropInk
+    @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var settings: SettingsManager
+
+    // 与歌词共用封面明暗判定，选中时保留平台强调色。
+    private var lightBackdrop: Bool { backdropInk == Color.black }
+    private var buttonInk: Color { (backdropInk ?? .white).opacity(0.72) }
+    private var selectedInk: Color { lightBackdrop ? Theme.accentDeep : Theme.accent }
+    @Binding var showsVolumeControl: Bool
+    let showsLyrics: Bool
+    let showsQueue: Bool
+    let onToggleLyrics: () -> Void
+    let onToggleQueue: () -> Void
+    let onOpenComments: () -> Void
+    let onOpenSoundEffects: () -> Void
+    @State private var showAddToPlaylist = false
+
+    private var actions: [PlayerBottomAction] { settings.playerBottomActions }
+
+    var body: some View {
+        // 底部常用按钮由“设置 → 播放器 → 底部常用功能管理”定制，2...5 个。
+        HStack(spacing: 0) {
+            ForEach(actions) { action in
+                control(for: action)
+            }
+        }
+        .addToPlaylistPicker(isPresented: $showAddToPlaylist) {
+            player.currentTrack.map { AddToPlaylistSheet(track: $0) }
+        }
+    }
+
+    @ViewBuilder
+    private func control(for action: PlayerBottomAction) -> some View {
+        switch action {
+        case .lyrics:
+            secondaryButton(
+                icon: showsLyrics && !showsQueue ? "quote.bubble.fill" : "quote.bubble",
+                label: showsLyrics ? "显示封面" : "显示歌词",
+                isActive: showsLyrics && !showsQueue,
+                identifier: "lyrics"
+            ) { onToggleLyrics() }
+
+        case .comments:
+            secondaryButton(icon: "text.bubble", label: "查看评论", identifier: "comments") {
+                onOpenComments()
+            }
+
+        case .queue:
+            secondaryButton(
+                icon: "list.bullet",
+                label: showsQueue ? "关闭播放列表" : "播放列表",
+                isActive: showsQueue,
+                identifier: "queue"
+            ) { onToggleQueue() }
+
+        case .source:
+            glassMenuLabel {
+                PlaybackSourceMenu()
+            }
+            .accessibilityIdentifier("nowPlayingBottom-source")
+
+        case .playNext:
+            secondaryButton(
+                icon: "text.line.first.and.arrowtriangle.forward",
+                label: "下一首播放",
+                identifier: "playNext"
+            ) {
+                guard let track = player.currentTrack else { return }
+                player.addToPlayNext(track)
+            }
+            .disabled(player.currentTrack == nil)
+
+        case .addToPlaylist:
+            secondaryButton(icon: "music.note.list", label: "加入歌单", identifier: "addToPlaylist") {
+                guard player.currentTrack != nil else { return }
+                showAddToPlaylist = true
+            }
+            .disabled(player.currentTrack == nil)
+
+        case .soundEffects:
+            secondaryButton(icon: "waveform", label: "音效", identifier: "soundEffects") {
+                onOpenSoundEffects()
+            }
+
+        case .playMode:
+            secondaryMenu(
+                icon: currentPlayModeIcon,
+                label: "播放方式",
+                identifier: "playMode"
+            ) {
+                Button {
+                    player.applyPlaybackMode(.shuffle)
+                } label: {
+                    if player.repeatMode != .one && player.shuffleEnabled {
+                        Label("随机播放", systemImage: "checkmark")
+                    } else {
+                        Label("随机播放", systemImage: "shuffle")
+                    }
+                }
+                Button {
+                    player.applyPlaybackMode(.loopAll)
+                } label: {
+                    if player.repeatMode != .one && !player.shuffleEnabled {
+                        Label("列表循环", systemImage: "checkmark")
+                    } else {
+                        Label("列表循环", systemImage: "repeat")
+                    }
+                }
+                Button {
+                    player.applyPlaybackMode(.loopOne)
+                } label: {
+                    if player.repeatMode == .one {
+                        Label("单曲循环", systemImage: "checkmark")
+                    } else {
+                        Label("单曲循环", systemImage: "repeat.1")
+                    }
+                }
+            }
+
+        case .sleep:
+            glassMenuLabel {
+                SleepTimerMenu(player: player)
+            }
+            .accessibilityIdentifier("nowPlayingBottom-sleep")
+
+        case .download:
+            if let track = player.currentTrack {
+                secondaryMenu(
+                    icon: "arrow.down.circle",
+                    label: "下载",
+                    identifier: "download"
+                ) {
+                    TrackDownloadActions(track: track, showsIcons: true)
+                }
+            } else {
+                secondaryButton(icon: "arrow.down.circle", label: "下载", identifier: "download") {}
+                    .disabled(true)
+            }
+        }
+    }
+
+    private var currentPlayModeIcon: String {
+        if player.repeatMode == .one { return "repeat.1" }
+        return player.shuffleEnabled ? "shuffle" : "repeat"
+    }
+
+    private var volumeIcon: String {
+        let volume = player.volume
+        if volume == 0 { return "speaker.slash" }
+        if volume < 0.5 { return "speaker.wave.1" }
+        return "speaker.wave.2"
+    }
+
+    private func secondaryButton(
+        icon: String,
+        label: String,
+        isActive: Bool = false,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(isActive ? selectedInk : buttonInk)
+                .frame(width: 50, height: 50)
+                .compatGlass(interactive: true, in: Circle())
+                .environment(\.colorScheme, lightBackdrop ? .light : .dark)
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.pressable)
+        .accessibilityLabel(Text(label))
+        .accessibilityAddTraits(isActive ? .isSelected : [])
+        .accessibilityIdentifier("nowPlayingBottom-\(identifier)")
+    }
+
+    private func secondaryMenu<Content: View>(
+        icon: String,
+        label: String,
+        identifier: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        Menu {
+            content()
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 20, weight: .medium))
+                .foregroundStyle(buttonInk)
+                .frame(width: 50, height: 50)
+                .compatGlass(interactive: true, in: Circle())
+                .environment(\.colorScheme, lightBackdrop ? .light : .dark)
+                .frame(maxWidth: .infinity)
+        }
+        .accessibilityLabel(Text(label))
+        .accessibilityIdentifier("nowPlayingBottom-\(identifier)")
+    }
+
+    private func glassMenuLabel<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .labelStyle(.iconOnly)
+            .font(.system(size: 20, weight: .medium))
+            .foregroundStyle(buttonInk)
+            .frame(width: 50, height: 50)
+            .compatGlass(interactive: true, in: Circle())
+            .environment(\.colorScheme, lightBackdrop ? .light : .dark)
+            .frame(maxWidth: .infinity)
+    }
+}
+
+private struct Triangle: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path { path in
+            path.move(to: CGPoint(x: rect.midX, y: rect.maxY))
+            path.addLine(to: CGPoint(x: rect.minX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+            path.closeSubpath()
+        }
+    }
+}
+#endif
+
+private struct IOSMinimalLyricsColumn: View {
+    @Environment(\.playerBackdropInk) private var backdropInk
+    @Environment(\.isLyricsTapSuppressed) private var isLyricsTapSuppressed
+    private var annotationInk: Color {
+        #if os(iOS)
+        if let backdropInk, !settings.playerFlowInk {
+            return settings.usesWhitePlayerLyrics ? backdropInk : (settings.lyricInk ?? backdropInk)
+        }
+        #endif
+        return .white
+    }
+    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var clock = PlayerService.shared.clock
+    @EnvironmentObject private var settings: SettingsManager
+
+    let onClose: () -> Void
+
+    @State private var activeIndex: Int?
+    @State private var selectedIndex: Int?
+    @State private var nearestIndex: Int?
+    @State private var lineCenters: [Int: CGFloat] = [:]
+    @State private var isDragging = false
+    @State private var suppressesAutoScroll = false
+    @State private var scrollSettleTask: Task<Void, Never>?
+    @State private var selectionTimeoutTask: Task<Void, Never>?
+    /// 判定为横向后就不再滚歌词：横滑不推动歌词，退出播放器由外层的
+    /// 歌词分页（NowPlayingLyricsPager）在同一次滑动里判定。
+    @State private var horizontalDismiss = false
+
+    var body: some View {
+        GeometryReader { geometry in
+            Group {
+                if let lyrics = player.lyrics, !lyrics.isEmpty {
+                    ScrollViewReader { proxy in
+                        ScrollView(showsIndicators: false) {
+                            LazyVStack(alignment: .leading, spacing: 4) {
+                                Color.clear.frame(height: geometry.size.height / 2)
+                                ForEach(lyrics.lines) { line in
+                                    lyricLine(
+                                        line,
+                                        isActive: line.id == activeIndex,
+                                        isSelected: line.id == selectedIndex,
+                                        availableWidth: geometry.size.width,
+                                        flow: settings.playerFlowInk
+                                            ? flowSlice(for: line.id, height: geometry.size.height)
+                                            : nil
+                                    ) {
+                                        guard !isLyricsTapSuppressed() else { return }
+                                        guard let selectedIndex else {
+                                            closeLyrics()
+                                            return
+                                        }
+                                        guard selectedIndex == line.id else {
+                                            returnToActiveLine(proxy: proxy)
+                                            return
+                                        }
+                                        selectionTimeoutTask?.cancel()
+                                        selectionTimeoutTask = nil
+                                        suppressesAutoScroll = true
+                                        player.seek(to: line.time) {
+                                            suppressesAutoScroll = false
+                                        }
+                                        activeIndex = line.id
+                                        self.selectedIndex = nil
+                                        nearestIndex = nil
+                                    }
+                                    .id(line.id)
+                                    .background {
+                                        GeometryReader { lineGeometry in
+                                            Color.clear.preference(
+                                                key: MinimalLyricCentersKey.self,
+                                                value: [
+                                                    line.id: lineGeometry.frame(
+                                                        in: .named("immersiveLyrics")
+                                                    ).midY
+                                                ]
+                                            )
+                                        }
+                                    }
+                                }
+                                Color.clear.frame(height: geometry.size.height / 2)
+                            }
+                            .padding(.horizontal, 2)
+                        }
+                        .coordinateSpace(name: "immersiveLyrics")
+                        .mask(edgeMask)
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: closeLyrics)
+                        .accessibilityIdentifier("syncedLyricsScroll")
+                        .onPreferenceChange(MinimalLyricCentersKey.self) { centers in
+                            lineCenters = centers
+                            guard isDragging || scrollSettleTask != nil else { return }
+                            nearestIndex = nearestLine(
+                                to: geometry.size.height / 2,
+                                in: centers
+                            )
+                            guard !isDragging else { return }
+                            scheduleScrollSelection(
+                                guideY: geometry.size.height / 2,
+                                proxy: proxy
+                            )
+                        }
+                        .onAppear {
+                            activeIndex = lyrics.activeIndex(at: clock.progress + 0.2)
+                            if let activeIndex {
+                                Task { @MainActor in
+                                    await Task.yield()
+                                    proxy.scrollTo(activeIndex, anchor: .center)
+                                }
+                            }
+                        }
+                        .onChange(of: clock.progress) { _ in
+                            let index = lyrics.activeIndex(at: clock.progress + 0.2)
+                            guard index != activeIndex else { return }
+                            activeIndex = index
+                            guard !suppressesAutoScroll,
+                                  !isDragging, scrollSettleTask == nil,
+                                  selectedIndex == nil, let index else { return }
+                            withAnimation(.timingCurve(0.22, 1, 0.36, 1, duration: 0.38)) {
+                                proxy.scrollTo(index, anchor: .center)
+                            }
+                        }
+                        .onChange(of: player.currentTrack?.id) { _ in
+                            activeIndex = nil
+                            selectedIndex = nil
+                            nearestIndex = nil
+                            suppressesAutoScroll = false
+                            scrollSettleTask?.cancel()
+                            scrollSettleTask = nil
+                            selectionTimeoutTask?.cancel()
+                            selectionTimeoutTask = nil
+                        }
+                        .scrollDisabled(horizontalDismiss)
+                        .simultaneousGesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    // 先判方向：横向（允许 ±35° 倾斜）就锁住纵向滚动，
+                                    // 否则用户在歌词上横滑会被当成上下翻歌词。
+                                    if !horizontalDismiss && !isDragging,
+                                       abs(value.translation.width) > 10,
+                                       abs(value.translation.width) > abs(value.translation.height) * 1.4 {
+                                        horizontalDismiss = true
+                                    }
+                                    if horizontalDismiss { return }
+                                    if !isDragging {
+                                        scrollSettleTask?.cancel()
+                                        scrollSettleTask = nil
+                                        selectionTimeoutTask?.cancel()
+                                        selectionTimeoutTask = nil
+                                        selectedIndex = nil
+                                        isDragging = true
+                                    }
+                                    nearestIndex = nearestLine(
+                                        to: geometry.size.height / 2,
+                                        in: lineCenters
+                                    )
+                                }
+                                .onEnded { _ in
+                                    if horizontalDismiss {
+                                        horizontalDismiss = false
+                                        isDragging = false
+                                        return
+                                    }
+                                    isDragging = false
+                                    scheduleScrollSelection(
+                                        guideY: geometry.size.height / 2,
+                                        proxy: proxy
+                                    )
+                                }
+                        )
+                        .overlay {
+                            selectionGuide(lyrics: lyrics)
+                        }
+                    }
+                } else if player.lyrics?.isInstrumental == true {
+                    VStack(spacing: 10) {
+                        Image(systemName: "music.quarternote.3")
+                            .font(.system(size: 36, weight: .light))
+                            .foregroundStyle(.white.opacity(0.4))
+                        Text("纯音乐，请欣赏")
+                            .font(.system(size: 15))
+                            .foregroundStyle(.white.opacity(0.6))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: closeLyrics)
+                } else if player.isLoadingLyrics {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Text("暂无歌词")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.white.opacity(0.55))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture(perform: closeLyrics)
+                }
+            }
+        }
+        .onDisappear {
+            scrollSettleTask?.cancel()
+            selectionTimeoutTask?.cancel()
+        }
+    }
+
+    @ViewBuilder
+    private func selectionGuide(lyrics: ParsedLyrics) -> some View {
+        let isScrolling = isDragging || scrollSettleTask != nil
+        if let index = isScrolling ? nearestIndex : selectedIndex,
+           lyrics.lines.indices.contains(index) {
+            HStack(spacing: 8) {
+                if isScrolling {
+                    Canvas { context, size in
+                        var path = Path()
+                        path.move(to: CGPoint(x: 0, y: size.height / 2))
+                        path.addLine(to: CGPoint(x: size.width, y: size.height / 2))
+                        context.stroke(
+                            path,
+                            with: .color(.white.opacity(0.45)),
+                            style: StrokeStyle(lineWidth: 1, dash: [5, 4])
+                        )
+                    }
+                    .frame(height: 1)
+                } else {
+                    Spacer()
+                }
+
+                Text(Formatters.duration(lyrics.lines[index].time))
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.72))
+                    .offset(x: 25)
+            }
+            .padding(.horizontal, 2)
+            .allowsHitTesting(false)
+        }
+    }
+
+    private func nearestLine(to guideY: CGFloat, in centers: [Int: CGFloat]) -> Int? {
+        centers.min { abs($0.value - guideY) < abs($1.value - guideY) }?.key
+    }
+
+    private func scheduleScrollSelection(guideY: CGFloat, proxy: ScrollViewProxy) {
+        scrollSettleTask?.cancel()
+        // ponytail: iOS 16 has no scroll phase API; replace with onScrollPhaseChange
+        // when the deployment target reaches iOS 18.
+        scrollSettleTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            let selection = nearestLine(to: guideY, in: lineCenters) ?? nearestIndex
+            selectedIndex = selection
+            nearestIndex = selection
+            scrollSettleTask = nil
+            guard let selection else { return }
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+                proxy.scrollTo(selection, anchor: .center)
+            }
+            scheduleSelectionTimeout(proxy: proxy)
+        }
+    }
+
+    private func scheduleSelectionTimeout(proxy: ScrollViewProxy) {
+        selectionTimeoutTask?.cancel()
+        selectionTimeoutTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, selectedIndex != nil else { return }
+            returnToActiveLine(proxy: proxy)
+        }
+    }
+
+    private func returnToActiveLine(proxy: ScrollViewProxy) {
+        selectionTimeoutTask?.cancel()
+        selectionTimeoutTask = nil
+        selectedIndex = nil
+        nearestIndex = nil
+        guard let activeIndex else { return }
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            proxy.scrollTo(activeIndex, anchor: .center)
+        }
+    }
+
+    private func closeLyrics() {
+        scrollSettleTask?.cancel()
+        scrollSettleTask = nil
+        selectionTimeoutTask?.cancel()
+        selectionTimeoutTask = nil
+        selectedIndex = nil
+        nearestIndex = nil
+        isDragging = false
+        onClose()
+    }
+
+    private var edgeMask: some View {
+        LinearGradient(
+            stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black, location: 0.12),
+                .init(color: .black, location: 0.85),
+                .init(color: .clear, location: 1),
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    /// 流光：按「当前视口里的行」从起始色到末尾色铺开，
+    /// 横屏这套精简歌词以前没接这个开关，所以只有竖屏能看到渐变。
+    private func flowSlice(for id: Int, height: CGFloat) -> LyricFlowSlice {
+        let ordered = lineCenters.keys.sorted { (lineCenters[$0] ?? 0) < (lineCenters[$1] ?? 0) }
+        let visible = ordered.filter {
+            guard let center = lineCenters[$0] else { return false }
+            return center >= -24 && center <= height + 24
+        }
+        guard let index = visible.firstIndex(of: id), visible.count > 1 else {
+            return settings.flowRamp.slice(at: 0)
+        }
+        return settings.flowRamp.slice(at: Double(index) / Double(visible.count - 1))
+    }
+
+    private func lyricLine(
+        _ line: LyricLine,
+        isActive: Bool,
+        isSelected: Bool,
+        availableWidth: CGFloat,
+        flow: LyricFlowSlice?,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(alignment: settings.lyricsAlignment.frameAlignment.horizontal, spacing: 3) {
+                if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
+                    Text(romaji)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(annotationInk.opacity(isActive ? 0.7 : 0.35))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .scaleEffect(isActive ? 1.02 : 12.0 / 13.0, anchor: settings.lyricsAlignment.scaleAnchor)
+                }
+
+                LyricMainText(
+                    line: line, isActive: isActive,
+                    size: 17, weight: .bold,
+                    verbatim: settings.verbatimLyrics,
+                    alignment: settings.lyricsAlignment.nsTextAlignment,
+                    flow: flow
+                )
+                    .fixedSize(horizontal: false, vertical: true)
+                    .scaleEffect(isActive ? 1.02 : 16.0 / 17.0, anchor: settings.lyricsAlignment.scaleAnchor)
+
+                if settings.showLyricsTranslation, let translation = line.translation {
+                    Text(translation)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(annotationInk.opacity(isActive ? 0.7 : 0.35))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .scaleEffect(isActive ? 1.02 : 12.0 / 13.0, anchor: settings.lyricsAlignment.scaleAnchor)
+                }
+            }
+            .multilineTextAlignment(settings.lyricsAlignment.textAlignment)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, alignment: settings.lyricsAlignment.frameAlignment)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(.white.opacity(isSelected ? 0.14 : 0))
+            )
+            .contentShape(Rectangle())
+            .padding(.trailing, availableWidth * (1 - 1 / 1.02))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .animation(.spring(response: 0.28, dampingFraction: 0.9), value: isActive)
+        .animation(.easeOut(duration: 0.18), value: isSelected)
+    }
+}
+
+private struct MinimalLyricCentersKey: PreferenceKey {
+    static var defaultValue: [Int: CGFloat] = [:]
+
+    static func reduce(value: inout [Int: CGFloat], nextValue: () -> [Int: CGFloat]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+// MARK: - Minimal track info row
+
+private struct MinimalTrackInfoRow: View {
+    @AppStorage("player.artworkFlow") private var artworkFlow = true
+    @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
+    @State private var showAddToPlaylist = false
+    @State private var commentsTrack: Track?
+    @State private var showLyricSize = false
+    @State private var airPlayRequest = 0
+    let onOpenDestination: (Destination) -> Void
+    let onOpenSoundEffects: () -> Void
+    var metadataOnly = false
+    var actionsOnly = false
+
+    var body: some View {
+        Group {
+            if metadataOnly {
+                metadata(alignment: .center, textAlignment: .center)
+                    .padding(.horizontal, 48)
+            } else if actionsOnly {
+                if let track = player.currentTrack {
+                    HStack {
+                        favoriteButton(for: track)
+                        Spacer()
+                        SoundEffectsButton(
+                            action: onOpenSoundEffects,
+                            diameter: 44,
+                            glyphSize: 18,
+                            showsBackground: false
+                        )
+                        moreMenu(for: track)
+                    }
+                }
+            } else {
+                HStack(spacing: 8) {
+                    metadata(alignment: .leading, textAlignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if let track = player.currentTrack {
+                        favoriteButton(for: track)
+                        SoundEffectsButton(
+                            action: onOpenSoundEffects,
+                            diameter: 44,
+                            glyphSize: 18,
+                            showsBackground: false
+                        )
+                        moreMenu(for: track)
+                    }
+                }
+            }
+        }
+        .addToPlaylistPicker(isPresented: $showAddToPlaylist) {
+            player.currentTrack.map { AddToPlaylistSheet(track: $0) }
+        }
+        .sheet(isPresented: $showLyricSize) {
+            LyricSizeSheet()
+        }
+        .sheet(item: $commentsTrack) { track in
+            SongCommentsView(track: track)
+        }
+    }
+
+    private func metadata(
+        alignment: HorizontalAlignment,
+        textAlignment: TextAlignment
+    ) -> some View {
+        VStack(alignment: alignment, spacing: 4) {
+            HStack(spacing: 6) {
+                MarqueeText(
+                    text: player.currentTrack?.name ?? "",
+                    fontSize: 17,
+                    fontWeight: .bold,
+                    tint: PlatformColor.white,
+                    hugsText: true
+                )
+                .frame(height: 21)
+                .layoutPriority(1)
+                if player.currentTrack?.fee == 1 {
+                    VIPBadge()
+                }
+            }
+            if let track = player.currentTrack {
+                NowPlayingTrackDestinationLinks(
+                    track: track,
+                    font: .footnote,
+                    color: .white.opacity(0.62),
+                    scrolls: true,
+                    centerWhenFitting: textAlignment == .center,
+                    platformFont: .preferredFont(forTextStyle: .footnote),
+                    onOpenDestination: onOpenDestination
+                )
+            }
+        }
+        .multilineTextAlignment(textAlignment)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("immersiveTrackMetadata")
+    }
+
+    private func favoriteButton(for track: Track) -> some View {
+        let liked = account.isLiked(track)
+        return FavoriteAccountButton(track: track) {
+            Image(systemName: liked ? "heart.fill" : "heart")
+                .font(.system(size: 22, weight: .medium))
+                .foregroundStyle(liked ? Theme.heartColor : .white.opacity(0.88))
+                .frame(width: 44, height: 44)
+        }
+        .accessibilityLabel(liked ? "取消收藏" : "收藏")
+        .accessibilityIdentifier("immersiveFavoriteButton")
+    }
+
+    private func moreMenu(for track: Track) -> some View {
+        Menu {
+            SongCommentsMenuButton(track: track, showsIcons: true) {
+                commentsTrack = track
+            }
+            #if os(iOS)
+            PlaybackSourceMenu()
+            #endif
+            Menu {
+                ForEach(player.availableLyricsSources(for: track)) { source in
+                    Button {
+                        player.selectLyricsSource(source, for: track)
+                    } label: {
+                        if player.lyricsSource(for: track) == source {
+                            Label(source.title, systemImage: "checkmark")
+                        } else {
+                            Text(source.title)
+                        }
+                    }
+                }
+            } label: {
+                Label("歌词来源", systemImage: "text.quote")
+            }
+            Divider()
+            Button {
+                showLyricSize = true
+            } label: {
+                Label("歌词显示", systemImage: "textformat.size")
+            }
+            Toggle(isOn: $artworkFlow) {
+                Label("背景流光", systemImage: "sparkles")
+            }
+            Toggle(isOn: $settings.hideTransportWhilePlaying) {
+                Label("播放时收起操控栏", systemImage: "rectangle.compress.vertical")
+            }
+            TrackDownloadActions(track: track, showsIcons: true)
+            Divider()
+            Button {
+                airPlayRequest += 1
+            } label: {
+                Label("AirPlay", systemImage: "airplayaudio")
+            }
+
+            Button {
+                player.addToPlayNext(track)
+            } label: {
+                Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+            }
+
+            Button {
+                showAddToPlaylist = true
+            } label: {
+                Label("加入歌单…", systemImage: "music.note.list")
+            }
+
+            Divider()
+
+            #if os(iOS)
+            TrackBlacklistMenu(track: track, showsIcons: true)
+            SleepTimerMenu(player: player)
+
+            Divider()
+            #endif
+
+            Button {
+                Platform.copyToPasteboard(
+                    string: Upstream.songPageURL(id: track.id)?.absoluteString ?? ""
+                )
+                ToastCenter.shared.show(String(localized: "链接已复制"))
+            } label: {
+                Label("复制链接", systemImage: "link")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 22, weight: .medium))
+                .foregroundStyle(.white.opacity(0.88))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        #if os(iOS)
+        // Let the native menu animate from a stable source frame.
+        .buttonStyle(.plain)
+        #else
+        .buttonStyle(.pressable)
+        #endif
+        .accessibilityLabel("更多操作")
+        .accessibilityIdentifier("immersiveMoreMenu")
+        .background {
+            RoutePickerButton(
+                diameter: 1, glyphSize: 1, request: airPlayRequest,
+                tint: .clear, background: .clear
+            )
+            .opacity(0.01)
+        }
+    }
+}
+
+private struct MinimalTransportControls: View {
+    @EnvironmentObject private var player: PlayerService
+    @Binding var showQueue: Bool
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button {
+                showQueue = true
+            } label: {
+                Image(systemName: "list.bullet")
+                    .font(.system(size: 20, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            }
+            .accessibilityLabel("播放列表")
+            .accessibilityIdentifier("immersivePlaylistButton")
+                .frame(maxWidth: .infinity)
+
+            Button(action: player.isFMMode ? player.fmTrash : player.previous) {
+                Image(systemName: player.isFMMode ? "trash" : "backward.fill")
+                    .font(.system(size: 25, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 58)
+            }
+            .accessibilityLabel(player.isFMMode ? "不喜欢" : "上一首")
+
+            Button(action: player.togglePlayPause) {
+                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 38, weight: .bold))
+                    .contentTransition(.opacity)
+                    .frame(maxWidth: .infinity, minHeight: 64)
+            }
+            .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+
+            Button(action: player.next) {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 25, weight: .semibold))
+                    .frame(maxWidth: .infinity, minHeight: 58)
+            }
+            .accessibilityLabel("下一首")
+
+            playbackModeButton
+                .frame(maxWidth: .infinity)
+        }
+        .foregroundStyle(.white)
+        .buttonStyle(.pressable)
+    }
+
+    @ViewBuilder
+    private var playbackModeButton: some View {
+        if player.isFMMode {
+            Color.clear
+                .frame(height: 44)
+        } else {
+            Button(action: player.cyclePlaybackMode) {
+                Image(systemName: playbackModeIcon)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(playbackModeTint)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .trailing)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(playbackModeLabel)
+        }
+    }
+
+    private var playbackModeIcon: String {
+        if player.shuffleEnabled { return "shuffle" }
+        switch player.repeatMode {
+        case .off, .all: return "repeat"
+        case .one: return "repeat.1"
+        }
+    }
+
+    private var playbackModeTint: Color {
+        (player.shuffleEnabled || player.repeatMode != .off)
+            ? Theme.accent
+            : .white.opacity(0.88)
+    }
+
+    private var playbackModeLabel: LocalizedStringKey {
+        if player.shuffleEnabled { return "随机播放" }
+        switch player.repeatMode {
+        case .off, .all: return "列表循环"
+        case .one: return "单曲循环"
+        }
+    }
+}
+
+
+#endif

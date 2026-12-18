@@ -1,0 +1,27 @@
+#!/bin/sh
+# 模拟器热更新：把 web 资源推入设备 files/hot/，再刷新 WebView。不重装、不清数据。
+#   ./hot.sh            推 artwork-palette.mjs icons.mjs track-matching.mjs player-overlays.css app.js app.css core.mjs index.html
+#   ./hot.sh app.js     只推一个
+set -e
+ADB="${ADB:-/Users/y/toolchains/bin/adb}"
+PKG=com.antunes.app
+HERE=$(cd "$(dirname "$0")" && pwd)
+ASSETS="$HERE/../../android/app/src/main/assets"
+FILES="${*:-artwork-palette.mjs icons.mjs track-matching.mjs player-overlays.css app.js app.css core.mjs index.html}"
+"$ADB" shell run-as "$PKG" mkdir -p files/hot
+for f in $FILES; do
+  # 每个文件用独立的临时名，并逐字节校验：共用同一个 tmp 名时，
+  # 上一次的残留会被 cp 进去（曾经把 app.css 当成 app.js 推上去，整页白屏）。
+  tmp="hot_upload_$$_$f"
+  "$ADB" push "$ASSETS/$f" "/data/local/tmp/$tmp" >/dev/null
+  "$ADB" shell run-as "$PKG" cp "/data/local/tmp/$tmp" "files/hot/$f"
+  "$ADB" shell rm -f "/data/local/tmp/$tmp"
+  want=$(wc -c <"$ASSETS/$f" | tr -d ' ')
+  got=$("$ADB" shell run-as "$PKG" wc -c "files/hot/$f" | tr -d '\r' | awk '{print $1}')
+  if [ "$want" != "$got" ]; then
+    echo "push failed: $f ($got/$want bytes)" >&2
+    exit 1
+  fi
+  echo "pushed $f ($got bytes)"
+done
+cd "$HERE" && node reload.mjs
