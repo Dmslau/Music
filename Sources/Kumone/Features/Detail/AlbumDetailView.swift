@@ -178,8 +178,7 @@ struct AlbumDetailView: View {
             } rows: {
                 VStack(spacing: isCompact ? 16 : 20) {
                     if showGradientSearch {
-                        TextField("搜索专辑内歌曲", text: $gradientQuery)
-                            .textFieldStyle(.roundedBorder).padding(.horizontal, 16)
+                        AppInlineSearch(placeholder: "搜索专辑内歌曲", text: $gradientQuery).padding(.horizontal, 16)
                     }
                     albumTrackRows(visible, queue: query.isEmpty ? nil : tracks)
                     albumTrackFooter
@@ -188,7 +187,7 @@ struct AlbumDetailView: View {
             }
             .toolbar {
                 if landscapeLeftWidth == nil {
-                    ToolbarItem(placement: .topBarTrailing) {
+                    GlassToolbarItem {
                         Button(action: search) {
                             Label("在专辑内查找", systemImage: "magnifyingglass")
                         }
