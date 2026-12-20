@@ -14,7 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  APP_NAME: Kumone
+  APP_NAME: Music
+  IPA_NAME: Music.ipa
 
 jobs:
   build:
@@ -44,21 +45,21 @@ jobs:
           test -d "$APP"
           mkdir -p "$RUNNER_TEMP/payload/Payload"
           cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
-          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/$APP_NAME-iOS-$VERSION.ipa" Payload)
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/$IPA_NAME" Payload)
           ls -la dist/
 
       - uses: actions/upload-artifact@v4
         with:
           name: ios-dist
-          path: dist/${{ env.APP_NAME }}-iOS-${{ env.VERSION }}.ipa
+          path: dist/${{ env.IPA_NAME }}
           if-no-files-found: error
 
       - name: Publish rolling latest release
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          IPA="dist/$APP_NAME-iOS-$VERSION.ipa"
+          IPA="dist/$IPA_NAME"
           NOTES="$RUNNER_TEMP/notes.md"
           {
             echo "自动构建 · $(git rev-parse --short HEAD)"
@@ -74,3 +75,10 @@ jobs:
             gh release create latest --latest --target "$GITHUB_SHA" --title "$APP_NAME latest (main)" --notes-file "$NOTES"
           fi
           gh release upload latest "$IPA" --clobber
+          # latest 发行只保留最新的 Music.ipa，清掉旧版本命名的附件。
+          for asset in $(gh release view latest --json assets --jq '.assets[].name'); do
+            if [ "$asset" != "$IPA_NAME" ]; then
+              gh release delete-asset latest "$asset" -y
+            fi
+          done
+          gh release edit latest --latest --title "$APP_NAME latest (main)" --notes-file "$NOTES"
