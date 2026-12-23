@@ -83,9 +83,11 @@ final class HomeViewModel: ObservableObject {
         async let albumsTask = try? MusicAPI.newAlbums(limit: 20)
         async let artistsTask = try? MusicAPI.topArtists()
 
+        let wasLoaded: Bool
+        if case .loaded = state { wasLoaded = true } else { wasLoaded = false }
         let primary = HomeFeed.sections(from: await blocksTask ?? [])
         guard isCurrent() else { return }
-        if !primary.isEmpty {
+        if !primary.isEmpty, !wasLoaded {
             sections = primary
             state = .loaded
         }
@@ -124,13 +126,26 @@ final class HomeViewModel: ObservableObject {
             roaming: roaming ?? [],
             similar: Array(similar.prefix(12))
         )
-        sections = HomeFeed.filling(primary, with: fallbacks)
-        toplists = visibleToplists
-        newAlbums = albums ?? []
-        topArtists = Array((artists ?? []).shuffled().prefix(6))
-        radarPlaylists = radar
-        state = playlists.isEmpty && newAlbums.isEmpty && sections.isEmpty
-            ? .error(String(localized: "网络连接失败")) : .loaded
+        let filledSections = HomeFeed.filling(primary, with: fallbacks)
+        let nextAlbums = albums ?? []
+        let nextArtists = Array((artists ?? []).shuffled().prefix(6))
+        let applyUpdate = {
+            self.recommendPlaylists = playlists
+            self.sections = filledSections
+            self.toplists = visibleToplists
+            self.newAlbums = nextAlbums
+            self.topArtists = nextArtists
+            self.radarPlaylists = radar
+            self.state = playlists.isEmpty && nextAlbums.isEmpty && filledSections.isEmpty
+                ? .error(String(localized: "网络连接失败")) : .loaded
+        }
+        if wasLoaded {
+            withAnimation(.easeInOut(duration: 0.22)) {
+                applyUpdate()
+            }
+        } else {
+            applyUpdate()
+        }
         if isCurrent(), case .loaded = state { didFinishLoad = true }
     }
 
@@ -198,8 +213,10 @@ final class HomeViewModel: ObservableObject {
 struct HomeView: View {
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.openDestination) private var openDestination
     @ObservedObject private var qqAuth = QQMusicAuth.shared
     @ObservedObject private var extraAuth = ExtraPlatformAuthStore.shared
+    @ObservedObject private var dailyRefresh = DailyRefreshCoordinator.shared
     /// 网易云板块单独一份模型：多平台推荐页里它是「别的平台的首页」，
     /// 与当前平台共用 `HomeViewModel.shared` 会互相清空对方的已加载状态。
     @StateObject private var isolatedModel = HomeViewModel()
@@ -253,6 +270,16 @@ struct HomeView: View {
         .navigationTitle("推荐")
         .task(id: "\(account.authenticatedAccountID ?? -1)|\(account.offlineScope ?? "")") {
             await model.load(accountID: account.authenticatedAccountID, scope: account.offlineScope, neteaseOnly: neteaseOnly)
+        }
+        .onChange(of: dailyRefresh.refreshToken) { _ in
+            Task {
+                await model.load(accountID: account.authenticatedAccountID, scope: account.offlineScope, force: true, neteaseOnly: neteaseOnly)
+            }
+        }
+        .onChange(of: dailyRefresh.homeRefreshToken) { _ in
+            Task {
+                await model.load(accountID: account.authenticatedAccountID, scope: account.offlineScope, force: true, neteaseOnly: neteaseOnly)
+            }
         }
         }
     }
@@ -316,7 +343,7 @@ struct HomeView: View {
 
     /// 开着别的平台时，推荐页改为「按设置顺序的块列表」，当前平台也作为其中一块。
     private var showsMultiPlatformFeed: Bool {
-        !embedded && HomeFeedBlock.enabled(homeFeedBlocks).count > 1
+        !embedded && HomeFeedBlock.sanitized(homeFeedBlocks, active: account.activePlatform).count > 1
     }
 
 #if os(iOS)
@@ -410,7 +437,9 @@ struct HomeView: View {
                 if columns != .right, showsHomeSection(HomeFeedSlot.radarPlaylists.rawValue), !model.radarPlaylists.isEmpty {
                     Shelf(title: "雷达歌单", rowHeight: Theme.Layout.coverShelfHeight) {
                         ForEach(model.radarPlaylists) { radar in
-                            NavigationLink(value: Destination.recommendedPlaylist(radar.id, .netease, radar: true)) {
+                            Button {
+                                openDestination(.recommendedPlaylist(radar.id, .netease, radar: true))
+                            } label: {
                                 CoverCardBody(
                                     coverURL: radar.coverURL?.resizedImageURL(384),
                                     title: radar.title,
@@ -428,7 +457,9 @@ struct HomeView: View {
                 if columns != .left, showsHomeSection(HomeFeedSlot.charts.rawValue), !model.toplists.isEmpty {
                     Shelf(title: "排行榜", seeAll: nil, rowHeight: Theme.Layout.coverShelfHeight) {
                         ForEach(model.toplists) { toplist in
-                            NavigationLink(value: Destination.recommendedPlaylist(toplist.id, .netease, chart: true)) {
+                            Button {
+                                openDestination(.recommendedPlaylist(toplist.id, .netease, chart: true))
+                            } label: {
                                 toplistCard(toplist)
                             }
                             .buttonStyle(.plain)
@@ -480,7 +511,9 @@ struct HomeView: View {
                     case .radarPlaylists: .recommendedPlaylist(playlist.id, .netease, radar: true)
                     default: .recommendedPlaylist(playlist.id, .netease)
                     }
-                    NavigationLink(value: destination) {
+                    Button {
+                        openDestination(destination)
+                    } label: {
                         CoverCardBody(
                             coverURL: playlist.coverURL?.resizedImageURL(384),
                             title: playlist.name,
@@ -612,7 +645,9 @@ struct HomeView: View {
     // MARK: - Cards
 
     private func playlistCard(_ playlist: PlaylistSummary) -> some View {
-        NavigationLink(value: Destination.recommendedPlaylist(playlist.id, .netease)) {
+        Button {
+            openDestination(.recommendedPlaylist(playlist.id, .netease))
+        } label: {
             CoverCardBody(
                 coverURL: playlist.coverURL?.resizedImageURL(384),
                 title: playlist.name,

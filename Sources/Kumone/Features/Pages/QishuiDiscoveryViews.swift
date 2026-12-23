@@ -157,6 +157,7 @@ final class QishuiHomeViewModel: ObservableObject {
 }
 
 struct QishuiHomeView: View {
+    @Environment(\.openDestination) private var openDestination
     /// 内嵌模式：作为「多平台推荐」板块显示时，不自己套 ScrollView 与导航标题。
     private let embedded: Bool
 
@@ -172,7 +173,7 @@ struct QishuiHomeView: View {
     @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
 
     /// 只有还开着别的平台时，才需要给自己的推荐页加标题来区分。
-    private var showsMultiPlatformFeed: Bool { HomeFeedBlock.enabled(homeFeedBlocks).count > 1 }
+    private var showsMultiPlatformFeed: Bool { HomeFeedBlock.sanitized(homeFeedBlocks, active: .qishui).count > 1 }
 
     // 推荐页板块不再提供管理开关，固定全部展示。
     private func shows(_ key: String) -> Bool { true }
@@ -190,15 +191,9 @@ struct QishuiHomeView: View {
         } else if showsMultiPlatformFeed {
             // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
             HomeFeedBlocksShelf()
-                .refreshable {
-                    await asSelf { await model.load(scope: recommendationScope, force: true) }
-                }
         } else {
             ScrollView { homeContent }
                 .navigationTitle("推荐")
-                .refreshable {
-                    await asSelf { await model.load(scope: recommendationScope, force: true) }
-                }
         }
     }
 
@@ -300,7 +295,9 @@ struct QishuiHomeView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(model.toplists) { item in
-                            NavigationLink(value: Destination.recommendedPlaylist(item.id, .qishui, chart: true)) {
+                            Button {
+                                openDestination(.recommendedPlaylist(item.id, .qishui, chart: true))
+                            } label: {
                                 ExtraCoverCard(
                                     coverURL: item.coverImgUrl?.resizedImageURL(640),
                                     title: item.name,
@@ -337,7 +334,9 @@ struct QishuiHomeView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(model.radios) { radio in
-                            NavigationLink(value: Destination.recommendedPlaylist(radio.id, .qishui)) {
+                            Button {
+                                openDestination(.recommendedPlaylist(radio.id, .qishui))
+                            } label: {
                                 ExtraCoverCard(
                                     coverURL: radio.coverURL?.resizedImageURL(640),
                                     title: radio.name,
@@ -409,7 +408,7 @@ struct KugouHomeView: View {
     @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
 
     /// 只有还开着别的平台时，才需要给自己的推荐页加标题来区分。
-    private var showsMultiPlatformFeed: Bool { HomeFeedBlock.enabled(homeFeedBlocks).count > 1 }
+    private var showsMultiPlatformFeed: Bool { HomeFeedBlock.sanitized(homeFeedBlocks, active: .kugou).count > 1 }
 
     private func shows(_ key: String) -> Bool { true }
 
@@ -426,15 +425,9 @@ struct KugouHomeView: View {
         } else if showsMultiPlatformFeed {
             // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
             HomeFeedBlocksShelf()
-                .refreshable {
-                    await asSelf { await model.load(scope: recommendationScope, force: true) }
-                }
         } else {
             ScrollView { homeContent }
                 .navigationTitle("推荐")
-                .refreshable {
-                    await asSelf { await model.load(scope: recommendationScope, force: true) }
-                }
         }
     }
 
@@ -520,12 +513,14 @@ struct KugouExploreView: View {
 }
 
 private struct ExtraExploreShelf: View {
+    @Environment(\.openDestination) private var openDestination
     let platform: MusicPlatform
     let category: String
     let fetch: () async throws -> (playlists: [PlaylistSummary], hasMore: Bool)
     let onOpenAll: () -> Void
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var cache = ExtraExploreCache.shared
+    @ObservedObject private var dailyRefresh = DailyRefreshCoordinator.shared
     @State private var isLoading = false
     @State private var errorMessage: String?
 
@@ -547,7 +542,9 @@ private struct ExtraExploreShelf: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(playlists) { playlist in
-                            NavigationLink(value: Destination.recommendedPlaylist(playlist.id, platform)) {
+                            Button {
+                                openDestination(.recommendedPlaylist(playlist.id, platform))
+                            } label: {
                                 ExtraCoverCard(
                                     coverURL: playlist.coverURL?.resizedImageURL(640),
                                     title: playlist.name
@@ -564,6 +561,12 @@ private struct ExtraExploreShelf: View {
         }
         .task(id: ProviderPlatformOverride.homeScope(for: platform)) {
             await load(force: false)
+        }
+        .onChange(of: dailyRefresh.refreshToken) { _ in
+            Task { await load(force: true) }
+        }
+        .onChange(of: dailyRefresh.homeRefreshToken) { _ in
+            Task { await load(force: true) }
         }
     }
 
@@ -590,6 +593,7 @@ private struct ExtraExploreShelf: View {
 private struct KugouExploreCategoryView: View {
     let sort: KugouMusicAPI.PlaylistSort
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.openDestination) private var openDestination
     @State private var playlists: [PlaylistSummary] = []
     @State private var isLoading = false
 
@@ -598,7 +602,9 @@ private struct KugouExploreCategoryView: View {
             LazyVStack(alignment: .leading, spacing: 20) {
                 CardGrid {
                     ForEach(playlists) { playlist in
-                        NavigationLink(value: Destination.recommendedPlaylist(playlist.id, .kugou)) {
+                        Button {
+                            openDestination(.recommendedPlaylist(playlist.id, .kugou))
+                        } label: {
                             ExtraCoverCard(
                                 coverURL: playlist.coverURL?.resizedImageURL(640),
                                 title: playlist.name
@@ -681,7 +687,7 @@ struct BodianHomeView: View {
     @AppStorage(HomeFeedBlock.blocksKey) private var homeFeedBlocks = ""
 
     /// 只有还开着别的平台时，才需要给自己的推荐页加标题来区分。
-    private var showsMultiPlatformFeed: Bool { HomeFeedBlock.enabled(homeFeedBlocks).count > 1 }
+    private var showsMultiPlatformFeed: Bool { HomeFeedBlock.sanitized(homeFeedBlocks, active: .bodian).count > 1 }
 
     private func shows(_ key: String) -> Bool { true }
 
@@ -698,15 +704,9 @@ struct BodianHomeView: View {
         } else if showsMultiPlatformFeed {
             // 多平台形态：推荐页就是按设置顺序排的块列表，当前平台也是其中一块。
             HomeFeedBlocksShelf()
-                .refreshable {
-                    await asSelf { await model.load(scope: recommendationScope, force: true) }
-                }
         } else {
             ScrollView { homeContent }
                 .navigationTitle("推荐")
-                .refreshable {
-                    await asSelf { await model.load(scope: recommendationScope, force: true) }
-                }
         }
     }
 
@@ -792,6 +792,7 @@ struct BodianExploreView: View {
 private struct BodianExploreCategoryView: View {
     let category: String
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.openDestination) private var openDestination
     @State private var playlists: [PlaylistSummary] = []
     @State private var isLoading = false
     @State private var hasMore = true
@@ -802,7 +803,9 @@ private struct BodianExploreCategoryView: View {
             LazyVStack(alignment: .leading, spacing: 20) {
                 CardGrid {
                     ForEach(playlists) { playlist in
-                        NavigationLink(value: Destination.recommendedPlaylist(playlist.id, .bodian)) {
+                        Button {
+                            openDestination(.recommendedPlaylist(playlist.id, .bodian))
+                        } label: {
                             ExtraCoverCard(
                                 coverURL: playlist.coverURL?.resizedImageURL(640),
                                 title: playlist.name
@@ -919,7 +922,9 @@ private struct QishuiExploreShelf: View {
     let category: String
     let onOpenAll: () -> Void
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.openDestination) private var openDestination
     @ObservedObject private var cache = ExtraExploreCache.shared
+    @ObservedObject private var dailyRefresh = DailyRefreshCoordinator.shared
     @State private var isLoading = false
     @State private var errorMessage: String?
 
@@ -949,7 +954,9 @@ private struct QishuiExploreShelf: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(playlists) { playlist in
-                            NavigationLink(value: Destination.recommendedPlaylist(playlist.id, .qishui)) {
+                            Button {
+                            openDestination(.recommendedPlaylist(playlist.id, .qishui))
+                        } label: {
                                 ExtraCoverCard(
                                     coverURL: playlist.coverURL?.resizedImageURL(640),
                                     title: playlist.name
@@ -987,6 +994,12 @@ private struct QishuiExploreShelf: View {
                 await load(reset: true)
             }
         }
+        .onChange(of: dailyRefresh.refreshToken) { _ in
+            Task { await load(reset: true) }
+        }
+        .onChange(of: dailyRefresh.homeRefreshToken) { _ in
+            Task { await load(reset: true) }
+        }
     }
 
     private func load(reset: Bool) async {
@@ -1020,6 +1033,7 @@ private struct QishuiExploreShelf: View {
 private struct QishuiExploreCategoryView: View {
     let category: String
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.openDestination) private var openDestination
     @StateObject private var model = QishuiExploreShelfModel()
 
     var body: some View {
@@ -1030,7 +1044,9 @@ private struct QishuiExploreCategoryView: View {
                 }
                 CardGrid {
                     ForEach(model.playlists) { playlist in
-                        NavigationLink(value: Destination.recommendedPlaylist(playlist.id, .qishui)) {
+                        Button {
+                            openDestination(.recommendedPlaylist(playlist.id, .qishui))
+                        } label: {
                             ExtraCoverCard(
                                 coverURL: playlist.coverURL?.resizedImageURL(640),
                                 title: playlist.name
@@ -1169,6 +1185,7 @@ private struct ExtraToplistShelf: View {
     let toplists: [ToplistItem]
     let platform: MusicPlatform
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.openDestination) private var openDestination
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1178,7 +1195,9 @@ private struct ExtraToplistShelf: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(toplists) { item in
-                        NavigationLink(value: Destination.recommendedPlaylist(item.id, platform, chart: true)) {
+                        Button {
+                            openDestination(.recommendedPlaylist(item.id, platform, chart: true))
+                        } label: {
                             ExtraCoverCard(
                                 coverURL: item.coverImgUrl?.resizedImageURL(640),
                                 title: item.name
@@ -1200,6 +1219,7 @@ private struct ExtraPlaylistShelf: View {
     let playlists: [PlaylistSummary]
     let platform: MusicPlatform
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.openDestination) private var openDestination
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -1209,7 +1229,9 @@ private struct ExtraPlaylistShelf: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 14) {
                     ForEach(playlists) { item in
-                        NavigationLink(value: Destination.recommendedPlaylist(item.id, platform)) {
+                        Button {
+                            openDestination(.recommendedPlaylist(item.id, platform))
+                        } label: {
                             ExtraCoverCard(
                                 coverURL: item.coverURL?.resizedImageURL(640),
                                 title: item.name
