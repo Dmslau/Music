@@ -53,12 +53,6 @@ enum NowPlayingPresentationMetrics {
         duration: 0.18
     )
 
-    /// 左边缘右滑退出：可触发的起始区域宽度与最小水平位移。
-    /// 歌词分页是自绘的（NowPlayingLyricsPager），这里保留 44pt 只是为了
-    /// 左边缘起手时先判退出、不被翻页吃掉。
-    static let edgeSwipeWidth: CGFloat = 44
-    static let edgeSwipeDistance: CGFloat = 44
-
     static let dismissDistance: CGFloat = 110
     static let dismissPrediction: CGFloat = 190
     static let miniPlayerExpandDistance: CGFloat = 28
@@ -182,10 +176,8 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                     .environment(\.dismissNowPlayingAction, dragState.dismissAction)
                     .environment(\.dismissNowPlayingDragAction, dragState.dragAction)
 
-                if isInteractive {
-                    // 压在内容之上：歌词页的横向分页手势在下面，右滑才能稳定退出。
-                    edgeSwipeBack.allowsHitTesting(true)
-                    if !landscape { dragIndicator(landscape: false) }
+                if isInteractive, !landscape {
+                    dragIndicator(landscape: false)
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -260,33 +252,6 @@ struct IOSNowPlayingPresentation<Content: View>: View {
             height: landscape ? NowPlayingPresentationMetrics.landscapeIndicatorHitHeight : NowPlayingPresentationMetrics.indicatorHitHeight
         )
         .accessibilityIdentifier("nowPlayingDismissIndicator")
-    }
-
-    /// 左边缘右滑退出：播放大页是全屏 cover，系统只提供下拉关闭，
-    /// 想从左侧往里划退出得自己接一个窄条手势。只在左边缘 26pt 内生效，
-    /// 不影响歌词横向滚动或其它点击。
-    private var edgeSwipeBack: some View {
-        HStack(spacing: 0) {
-            Color.clear
-                .frame(width: NowPlayingPresentationMetrics.edgeSwipeWidth)
-                .contentShape(Rectangle())
-                .gesture(edgeSwipeGesture)
-            Spacer(minLength: 0)
-        }
-        .frame(maxHeight: .infinity)
-        .accessibilityHidden(true)
-    }
-
-    private var edgeSwipeGesture: some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .global)
-            .onEnded { value in
-                let dx = value.translation.width
-                let dy = value.translation.height
-                // 必须是「明显向右、且基本水平」的滑动，避免和上下滚动抢手势。
-                guard dx > NowPlayingPresentationMetrics.edgeSwipeDistance,
-                      abs(dx) > abs(dy) * 1.4 else { return }
-                dismiss()
-            }
     }
 
     private var dismissGesture: some Gesture {

@@ -12,15 +12,15 @@ extension EnvironmentValues {
 }
 
 #if os(iOS)
-/// The iPhone now-playing lyrics container: supports right-swipe dismissal
-/// while suppressing accidental lyric line seeks/taps triggered by horizontal drags.
+/// The iPhone now-playing lyrics container. Suppresses accidental lyric line
+/// seeks/taps triggered by horizontal drags; the drag itself no longer dismisses
+/// the player (right-swipe dismissal is left to the system when available).
 struct NowPlayingLyricsPager<Lyrics: View>: View {
     let isShown: Bool
     let horizontalInset: CGFloat
     @Binding var suppressLyricsTapUntil: Date
     private let lyrics: Lyrics
 
-    @Environment(\.dismissNowPlayingAction) private var dismissNowPlaying
     @State private var isHorizontalDrag = false
 
     init(
@@ -59,9 +59,6 @@ struct NowPlayingLyricsPager<Lyrics: View>: View {
                 isHorizontalDrag = false
                 guard wasHorizontal else { return }
                 suppressLyricsTapUntil = Date().addingTimeInterval(0.4)
-                if dx >= 56, abs(dx) > abs(dy) * 1.4, let dismissNowPlaying {
-                    dismissNowPlaying()
-                }
             }
     }
 }

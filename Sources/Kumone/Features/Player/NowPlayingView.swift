@@ -2758,8 +2758,8 @@ private struct IOSMinimalLyricsColumn: View {
     @State private var suppressesAutoScroll = false
     @State private var scrollSettleTask: Task<Void, Never>?
     @State private var selectionTimeoutTask: Task<Void, Never>?
-    /// 判定为横向后就不再滚歌词：横滑不推动歌词，退出播放器由外层的
-    /// 歌词分页（NowPlayingLyricsPager）在同一次滑动里判定。
+    /// 判定为横向后就不再滚歌词：横滑不推动歌词，也不触发退出
+    /// （右滑关闭由系统交互式收起接管）。
     @State private var horizontalDismiss = false
 
     var body: some View {
