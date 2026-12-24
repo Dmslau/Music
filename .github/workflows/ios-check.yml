@@ -69,16 +69,36 @@ jobs:
             echo
             echo "未签名 IPA，请使用 AltStore / SideStore / Sideloadly 自签安装。"
           } > "$NOTES"
+          # gh release edit 不会刷新 published_at，所以每次删掉重建，
+          # 让 latest 发行的发布时间就是本次构建时间。
           if gh release view latest >/dev/null 2>&1; then
-            gh release edit latest --latest --title "$APP_NAME latest (main)" --notes-file "$NOTES"
-          else
-            gh release create latest --latest --target "$GITHUB_SHA" --title "$APP_NAME latest (main)" --notes-file "$NOTES"
+            gh release delete latest -y --cleanup-tag
           fi
+          gh release create latest --latest --target "$GITHUB_SHA" --title "$APP_NAME latest (main)" --notes-file "$NOTES"
           gh release upload latest "$IPA" --clobber
-          # latest 发行只保留最新的 Music.ipa，清掉旧版本命名的附件。
+          # 生成供 App 内更新检查用的 update.json：tag_name 用版本号，
+          # 附件只含 Music.ipa，附上大小和 sha256 摘要。
+          IPA_SIZE="$(stat -f%z "$IPA")"
+          IPA_SHA256="$(shasum -a 256 "$IPA" | awk '{print $1}')"
+          python3 - "$NOTES" "$VERSION" "$IPA_SIZE" "$IPA_SHA256" <<'PYEOF'
+          import json, sys
+          notes = open(sys.argv[1], encoding='utf-8').read()
+          manifest = {
+              "tag_name": "v" + sys.argv[2],
+              "body": notes,
+              "assets": [{
+                  "name": "Music.ipa",
+                  "size": int(sys.argv[3]),
+                  "digest": "sha256:" + sys.argv[4],
+              }],
+          }
+          with open("update.json", "w", encoding='utf-8') as f:
+              json.dump(manifest, f, ensure_ascii=False)
+          PYEOF
+          gh release upload latest update.json --clobber
+          # latest 发行只保留 Music.ipa 和 update.json，清掉旧版本命名的附件。
           for asset in $(gh release view latest --json assets --jq '.assets[].name'); do
-            if [ "$asset" != "$IPA_NAME" ]; then
+            if [ "$asset" != "$IPA_NAME" ] && [ "$asset" != "update.json" ]; then
               gh release delete-asset latest "$asset" -y
             fi
           done
-          gh release edit latest --latest --title "$APP_NAME latest (main)" --notes-file "$NOTES"
