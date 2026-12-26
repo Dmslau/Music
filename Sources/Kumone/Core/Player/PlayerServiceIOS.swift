@@ -137,6 +137,7 @@ final class PlayerService: ObservableObject {
     /// surfaced as "Recently Played" in the Dock menu.
     @Published private(set) var recentContexts: [PlayContext] = []
     @Published private(set) var lyrics: ParsedLyrics?
+    @Published private(set) var chorusSegments: [ChorusSegment] = []
     @Published private(set) var isLoadingLyrics = false
     @Published var activePanel: RightPanel?
     @Published var showNowPlaying = false
@@ -382,6 +383,14 @@ final class PlayerService: ObservableObject {
                       let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue),
                       reason == .oldDeviceUnavailable, self.isPlaying else { return }
                 self.pause()
+            }
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.recoverStrandedTransitionIfNeeded()
             }
         }
         #endif
@@ -1064,11 +1073,28 @@ final class PlayerService: ObservableObject {
     private var playingAlternateSource = false
 
     #if os(iOS)
+    /// 锁屏长时切歌若在极少数情况下被系统强行挂起在切歌空窗，回到前台时自动补拉一次当前曲目。
+    private func recoverStrandedTransitionIfNeeded() {
+        guard isPlaying, let track = currentTrack else { return }
+        let hasActiveOutput = (engine.currentItem != nil && engine.timeControlStatus != .paused) || flacPlayer != nil
+        guard isSwitchingTrack || !hasActiveOutput else { return }
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if engine.currentItem != nil && engine.timeControlStatus == .paused {
+            engine.play()
+        } else if engine.currentItem == nil && flacPlayer == nil {
+            startPlaying(track, resumeAt: progress)
+        }
+    }
+
     private func beginBackgroundTransitionTask() {
-        // FM fetch, URL resolution and buffering are one transition, not renewable leases.
-        guard backgroundTransitionTask == .invalid else { return }
-        backgroundTransitionTask = UIApplication.shared.beginBackgroundTask(withName: "com.antunes.track-transition") { [weak self] in
+        // 每次新切歌都向系统续领一个干净的后台过渡租约，再释放旧租约，避免跨曲沿用快到期的旧租约。
+        let previous = backgroundTransitionTask
+        let next = UIApplication.shared.beginBackgroundTask(withName: "com.antunes.track-transition") { [weak self] in
             self?.endBackgroundTransitionTask()
+        }
+        backgroundTransitionTask = next
+        if previous != .invalid && previous != next {
+            UIApplication.shared.endBackgroundTask(previous)
         }
     }
 
@@ -1120,6 +1146,7 @@ final class PlayerService: ObservableObject {
         pendingAudioResourceLoader = nil
         scrobbleIfNeeded(completed: false)
         currentTrack = track
+        PrefetchExpiryStore.markPlayed(trackID: track.id)
         QQMusicAuth.shared.recordPlay(track: track)
         LocalPlayStatsStore.shared.recordPlay(track: track, accountScope: AccountStore.shared.offlineScope)
         playbackAccountID = AccountStore.shared.profile?.userId
@@ -1131,8 +1158,8 @@ final class PlayerService: ObservableObject {
         customSourcePlatform = nil
         isTrial = false
         lyrics = nil
+        chorusSegments = []
         scrobbled = false
-        startScrobbled = false
         isPlaying = true
         isSwitchingTrack = !isPromotedMix
         lyricsCursor.activeIndex = nil
@@ -1176,6 +1203,9 @@ final class PlayerService: ObservableObject {
         #endif
         Task {
             await loadLyrics(for: track, generation: generation)
+        }
+        Task {
+            await loadChorus(for: track, generation: generation)
         }
         if isFMMode, !fmPlayingInsertion, radioMetadataPlatform(for: track) == .netease,
            track.album.picUrl?.isEmpty != false {
@@ -2116,7 +2146,6 @@ final class PlayerService: ObservableObject {
 
     private func handleUnplayable(_ track: Track) {
         isSwitchingTrack = false
-        endBackgroundTransitionTask()
         consecutiveFailures += 1
         let reason = (track.noCopyright && lastResolveFailure == nil ? TrackPlayability.noCopyright.reason : lastResolveFailure)
             ?? track.playability(privilege: nil,
@@ -2127,12 +2156,17 @@ final class PlayerService: ObservableObject {
         engine.replaceCurrentItem(with: nil)
         releaseCurrentPlaybackResources()
         AudioSpectrum.shared.markIdle()
-        guard isPlaying else { return }
+        guard isPlaying else {
+            endBackgroundTransitionTask()
+            return
+        }
         if consecutiveFailures < 5 {
             advancingAfterFailure = true
+            beginBackgroundTransitionTask()
             advanceToNext(userInitiated: false)
         } else {
             isPlaying = false
+            endBackgroundTransitionTask()
         }
     }
 
@@ -2265,6 +2299,9 @@ final class PlayerService: ObservableObject {
         }
         pairSeeking = false
         if isPlaying && !awaitingPair {
+            #if os(iOS)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            #endif
             engine.play()
             scrobbleStartIfNeeded()
         } else {
@@ -2529,15 +2566,21 @@ final class PlayerService: ObservableObject {
         usesRadioLyrics(for: track) ? [.auto] : LyricsSourcePreference.allCases
     }
 
+    @Published private(set) var lyricsSourceVersion: Int = 0
+
     func lyricsSource(for track: Track) -> LyricsSourcePreference {
-        usesRadioLyrics(for: track) ? .auto : FallbackLyricsService.source(for: track.id)
+        _ = lyricsSourceVersion
+        return usesRadioLyrics(for: track) ? .auto : FallbackLyricsService.source(for: track)
     }
 
     func selectLyricsSource(_ source: LyricsSourcePreference, for track: Track) {
         if !usesRadioLyrics(for: track) {
-            FallbackLyricsService.setSource(source, for: track.id)
+            FallbackLyricsService.setSource(source, for: track)
+            lyricsSourceVersion &+= 1
         }
-        guard currentTrack?.id == track.id else {
+        let targetKey = FallbackLyricsService.storageKey(for: track)
+        let currentKey = currentTrack.flatMap(FallbackLyricsService.storageKey(for:))
+        guard currentTrack?.id == track.id && (targetKey == nil || targetKey == currentKey) else {
             ToastCenter.shared.show("已设为：\(source.title)")
             return
         }
@@ -2552,6 +2595,12 @@ final class PlayerService: ObservableObject {
                 ToastCenter.shared.show("\(source.title) 未找到该歌曲歌词")
             }
         }
+    }
+
+    private func loadChorus(for track: Track, generation: Int) async {
+        let segments = await ChorusService.shared.segments(for: track)
+        guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+        chorusSegments = segments
     }
 
     @discardableResult
@@ -2600,12 +2649,15 @@ final class PlayerService: ObservableObject {
             } else {
                 response = try? await MusicAPI.lyric(id: track.id)
             }
-            // 官方暂无歌词时再自动配对；电台不改变单曲原有的手动来源设置。
+            // 官方暂无歌词时再自动配对；电台不改变单曲原有的手动来源设置，且仅绑定到该单曲。
             if !FallbackLyricsService.hasUsableLyrics(response) {
                 if let matched = await FallbackLyricsService.resolveWithSource(for: track) {
                     response = matched.response
-                    if !radio, generation == resolveGeneration {
-                        FallbackLyricsService.setSource(matched.source, for: track.id)
+                    let trackKey = FallbackLyricsService.storageKey(for: track)
+                    let activeKey = currentTrack.flatMap(FallbackLyricsService.storageKey(for:))
+                    if !radio, generation == resolveGeneration, trackKey != nil, trackKey == activeKey {
+                        FallbackLyricsService.setSource(matched.source, for: track)
+                        lyricsSourceVersion &+= 1
                     }
                 }
             }
@@ -2668,6 +2720,8 @@ final class PlayerService: ObservableObject {
             DownloadManager.shared.$jobs.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$enableAudioCache.map { _ in }.eraseToAnyPublisher(),
             SettingsManager.shared.$audioQuality.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$preloadCount.map { _ in }.eraseToAnyPublisher(),
+            SettingsManager.shared.$preloadWifiOnly.map { _ in }.eraseToAnyPublisher(),
             NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).map { _ in }.eraseToAnyPublisher(),
         ]
         Publishers.MergeMany(player + environment)
@@ -2708,8 +2762,23 @@ final class PlayerService: ObservableObject {
     private func updatePrefetch() {
         #if os(iOS)
         if systemSession != nil { prepareNextLockScreenCover() }
-        // One next-track resolver for both playback modes; no earlier queue-wide fetch.
-        queuePrefetcher.update(nil)
+        Task { await PrefetchExpiryStore.purgeExpiredIfNeeded() }
+        let preloadCount = SettingsManager.shared.preloadCount
+        let wifiOnly = SettingsManager.shared.preloadWifiOnly
+        // 默认 1 首（或开启「仅 Wi-Fi」且当前为移动数据）：仅保留最后 20 秒的 checkMix 预加载。
+        let networkAllowed = networkState.connected && (!wifiOnly || (!networkState.expensive && !networkState.constrained))
+        guard preloadCount >= 2, isPlaying, !isBuffering, SettingsManager.shared.enableAudioCache,
+              networkAllowed, let current = currentTrack else {
+            queuePrefetcher.update(nil)
+            return
+        }
+        let upcoming = Array(nextCandidates().prefix(preloadCount).map(\.track))
+        guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
+        let scope = offlineAccountScope
+        let pending = Set(DownloadManager.shared.pendingJobs.filter { $0.accountScope == scope }.map(\.track.id))
+        queuePrefetcher.update(.init(scope: scope, currentTrackID: current.id, tracks: upcoming,
+                                     quality: SettingsManager.shared.audioQuality.rawValue,
+                                     pendingDownloadTrackIDs: pending, maxTracks: preloadCount, allowMetered: !wifiOnly))
         #else
         guard isPlaying, !isBuffering, SettingsManager.shared.enableAudioCache, let current = currentTrack,
               QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
@@ -3189,6 +3258,9 @@ final class PlayerService: ObservableObject {
                 Task {
                     await loadLyrics(for: session.currentTrack, generation: resolveGeneration)
                 }
+                Task {
+                    await loadChorus(for: session.currentTrack, generation: resolveGeneration)
+                }
             } catch { ToastCenter.shared.show(error.localizedDescription) }
             return
         }
@@ -3207,6 +3279,9 @@ final class PlayerService: ObservableObject {
             restoreCachedLyricsSynchronously(for: activeQueue[idx])
             Task {
                 await loadLyrics(for: activeQueue[idx], generation: resolveGeneration)
+            }
+            Task {
+                await loadChorus(for: activeQueue[idx], generation: resolveGeneration)
             }
         }
     }
