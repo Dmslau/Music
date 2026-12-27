@@ -352,15 +352,15 @@ final class CustomSourceStore: ObservableObject {
         return false
     }
 
-    /// 强制覆盖模式：先把所有已启用仓库的文件树取回来，全部成功后再清空本机全部音源，
-    /// 然后只按这些文件树重新导入，使本地音源与已启用的仓库完全一致。
-    /// 只要有任何一个仓库取不到文件列表（含被限流），本次就不删除任何本地音源。
+    /// 整体替换模式：先把所有已启用仓库的文件树和全部 `.js` 脚本下载好，
+    /// 全部成功后在内存中一次性整体替换本机全部音源，使本地音源与已启用的仓库完全一致。
+    /// 下载与校验期间旧音源一直可用；只要有任一仓库或文件取不到（含被限流），本次就不改动本地音源。
     /// 返回是否因为 GitHub 限流而中断。
     private func rebuildAllSourcesFromRepos() async -> Bool {
         let urls = subscribedGitHubRepoURLs.filter { enabledGitHubRepoURLs.contains($0) }
         guard !urls.isEmpty else { return false }
 
-        // 第一步：先把每个仓库的文件树拿到手。失败就原样保留本地音源。
+        // 第一步：把每个仓库的文件树拿到手。失败就原样保留本地音源。
         var plans: [(owner: String, repo: String, branch: String, paths: [String])] = []
         for url in urls {
             do {
@@ -372,35 +372,99 @@ final class CustomSourceStore: ObservableObject {
                 if let importError = error as? ImportError, case .rateLimited = importError {
                     lastUpdateResult = String(localized: "更新未完成：GitHub 接口被限流。可切换网络节点后重试，或开启并使用访问令牌。")
                         + "\n" + reason
-                    Self.log.warning("强制覆盖更新被限流中断，本地音源保持不变：\(url, privacy: .public)")
+                    Self.log.warning("整体替换更新被限流中断，本地音源保持不变：\(url, privacy: .public)")
                     return true
                 }
                 lastUpdateResult = String(localized: "更新未完成，本地音源保持不变。") + "\n" + reason
-                Self.log.warning("强制覆盖更新中止，本地音源保持不变：\(reason, privacy: .public)")
+                Self.log.warning("整体替换更新中止，本地音源保持不变：\(reason, privacy: .public)")
                 return false
             }
         }
 
-        // 第二步：文件树都确认能取到，才清空本机全部音源并重建。
-        removeAll()
-        Self.log.info("强制覆盖更新：已清空全部本地音源，开始按 \(plans.count, privacy: .public) 个仓库重新导入")
-
-        var totalImported = 0
-        var details: [String] = []
+        // 第二步：把所有 .js 脚本先下载到内存暂存区；这一步不碰本机音源，
+        // 因此启动自动更新期间用户点播放仍然在用旧的可用音源。
+        var staged: [(path: String, data: Data, sourceURL: String)] = []
         for plan in plans {
             for path in plan.paths {
                 do {
-                    let count = try await importGitHubJS(owner: plan.owner, repo: plan.repo, branch: plan.branch, path: path)
-                    totalImported += count
-                    if count > 0 { details.append("\(path)：导入成功") }
+                    let downloaded = try await downloadGitHubJS(
+                        owner: plan.owner, repo: plan.repo, branch: plan.branch, path: path)
+                    staged.append((path: path, data: downloaded.data, sourceURL: downloaded.rawURL.absoluteString))
                 } catch {
-                    details.append("\(path)：\(error.localizedDescription)")
+                    let reason = "\(path)：\(error.localizedDescription)"
+                    lastUpdateResult = String(localized: "更新未完成，本地音源保持不变。") + "\n" + reason
+                    Self.log.warning("整体替换更新下载失败，本地音源保持不变：\(reason, privacy: .public)")
+                    return false
                 }
             }
         }
-        let summary = String(localized: "已清空旧音源并重新导入：共 \(totalImported) 个音源")
+        guard !staged.isEmpty else {
+            lastUpdateResult = String(localized: "更新未完成，本地音源保持不变。")
+            return false
+        }
+
+        // 第三步：先在内存里构造好全部新音源并完成全部校验，
+        // 只要有一个可用音源才进入提交阶段；否则旧音源原封不动。
+        var prepared: [CustomSource] = []
+        var details: [String] = []
+        for item in staged {
+            let fileName = (item.path as NSString).lastPathComponent
+            guard let text = Self.decodeScriptData(item.data) else {
+                details.append("\(item.path)：\(ImportError.notScript.localizedDescription)")
+                continue
+            }
+            do {
+                let source = try Self.makeSource(
+                    script: text, fallbackName: (fileName as NSString).deletingPathExtension,
+                    sourceURL: item.sourceURL, existing: prepared)
+                if let index = prepared.firstIndex(where: { $0.id == source.id }) {
+                    prepared[index] = source
+                } else {
+                    prepared.append(source)
+                }
+            } catch {
+                details.append("\(item.path)：\(error.localizedDescription)")
+            }
+        }
+        guard !prepared.isEmpty else {
+            lastUpdateResult = String(localized: "更新未完成，本地音源保持不变。")
+                + (details.isEmpty ? "" : "\n" + details.joined(separator: "; "))
+            Self.log.warning("整体替换更新没有可用音源，本地音源保持不变")
+            return false
+        }
+
+        // 第四步：同步一次性替换（中间没有 await），不会出现旧音源被清空后等待导入的空窗。
+        let previousSources = sources
+        for id in previousSources.map(\.id) { unload(id) }
+        sources = prepared
+        statuses.removeAll()
+        updateNotices.removeAll()
+        save()
+        Self.log.info("整体替换更新：已一次性替换为 \(prepared.count, privacy: .public) 个新音源，开始逐个校验")
+
+        // 第五步：提交后再逐个加载运行时做校验；不可用的音源单独撤回，不影响其它新音源。
+        var totalImported = 0
+        for source in prepared {
+            do {
+                _ = try await capabilities(of: source.id)
+                totalImported += 1
+                details.append("\(source.name)：导入成功")
+            } catch {
+                details.append("\(source.name)：\(error.localizedDescription)")
+                remove(source.id)
+            }
+        }
+        if totalImported == 0, !previousSources.isEmpty {
+            // 极端情况下新音源全部不可用：恢复原来的音源，避免把本机音源清空。
+            sources = previousSources
+            statuses.removeAll()
+            updateNotices.removeAll()
+            save()
+            Self.log.warning("整体替换更新全部校验失败，已恢复原来的 \(previousSources.count, privacy: .public) 个音源")
+        }
+        let summary = String(localized: "导入完成：共 \(totalImported) 个音源")
         lastUpdateResult = details.isEmpty ? summary : summary + "\n" + details.joined(separator: "; ")
-        Self.log.info("强制覆盖更新完成：重新导入 \(totalImported, privacy: .public) 个音源")
+        Self.log.info("整体替换更新完成：可用音源 \(totalImported, privacy: .public) 个")
         return false
     }
 
@@ -445,6 +509,27 @@ final class CustomSourceStore: ObservableObject {
 
     @discardableResult
     private func upsert(script rawText: String, fallbackName: String, sourceURL: String?, isEnabled: Bool? = nil) throws -> CustomSource {
+        let source = try Self.makeSource(
+            script: rawText, fallbackName: fallbackName, sourceURL: sourceURL,
+            existing: sources, isEnabled: isEnabled)
+        if let existing = sources.firstIndex(where: { $0.id == source.id }) {
+            sources[existing] = source
+        } else {
+            sources.append(source)
+        }
+        unload(source.id)
+        save()
+        return source
+    }
+
+    /// 只做校验与构造，不触碰 `sources`；供导入和整体替换共用。
+    private static func makeSource(
+        script rawText: String,
+        fallbackName: String,
+        sourceURL: String?,
+        existing: [CustomSource],
+        isEnabled: Bool? = nil
+    ) throws -> CustomSource {
         var text = rawText
         if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
         guard !text.isEmpty else { throw ImportError.empty }
@@ -459,9 +544,9 @@ final class CustomSourceStore: ObservableObject {
             || text.contains("musicUrl")
         guard isRecognized else { throw ImportError.notScript }
         let name = header["name"].flatMap { $0.isEmpty ? nil : $0 } ?? (fallbackName.isEmpty ? String(localized: "未命名音源") : fallbackName)
-        let existing = sources.firstIndex { $0.name == String(name.prefix(48)) }
-        let source = CustomSource(
-            id: existing.map { sources[$0].id } ?? UUID().uuidString,
+        let existingIndex = existing.firstIndex { $0.name == String(name.prefix(48)) }
+        return CustomSource(
+            id: existingIndex.map { existing[$0].id } ?? UUID().uuidString,
             name: String(name.prefix(48)),
             summary: String((header["description"] ?? "").prefix(200)),
             version: String((header["version"] ?? "").prefix(24)),
@@ -469,17 +554,9 @@ final class CustomSourceStore: ObservableObject {
             homepage: String((header["homepage"] ?? "").prefix(200)),
             script: text,
             sourceURL: sourceURL,
-            isEnabled: isEnabled ?? existing.map { sources[$0].isEnabled } ?? true,
+            isEnabled: isEnabled ?? existingIndex.map { existing[$0].isEnabled } ?? true,
             importedAt: Date(),
             capabilities: nil)
-        if let existing {
-            sources[existing] = source
-        } else {
-            sources.append(source)
-        }
-        unload(source.id)
-        save()
-        return source
     }
 
     func importOnline(_ address: String) async throws -> CustomSource {
@@ -705,6 +782,25 @@ final class CustomSourceStore: ObservableObject {
         }
         Self.log.warning("GitHub 接口被限流（\(self.gitHubTokenEnabled ? "使用访问令牌" : "匿名请求，每小时 60 次", privacy: .public)）")
         return .rateLimited(resetAt: resetAt)
+    }
+
+    /// 从 raw.githubusercontent.com 下载单个 `.js` 脚本文本，供整体替换先暂存。
+    private func downloadGitHubJS(owner: String, repo: String, branch: String, path: String) async throws -> (data: Data, rawURL: URL) {
+        let encodedPath = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
+        guard let rawURL = URL(string: "https://raw.githubusercontent.com/\(owner)/\(repo)/\(branch)/\(encodedPath)") else {
+            throw ImportError.invalidURL
+        }
+        var request = URLRequest(url: rawURL, timeoutInterval: 60)
+        request.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        // raw 域名不占 API 限额，但私有仓库同样需要令牌。
+        if gitHubTokenEnabled, !gitHubToken.isEmpty {
+            request.setValue("Bearer \(gitHubToken)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw ImportError.download(http.statusCode)
+        }
+        return (data, rawURL)
     }
 
     /// 从 raw.githubusercontent.com 下载单个 `.js` 脚本并导入。

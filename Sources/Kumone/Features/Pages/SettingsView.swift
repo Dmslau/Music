@@ -145,8 +145,7 @@ fileprivate enum SettingsCategory: String, CaseIterable, Codable {
             ("允许与其他应用同时播放", "共同播放 混音播放"),
             ("音效", "均衡器 EQ"),
             ("睡眠定时", "定时关闭"),
-            ("自动混音", "智能衔接 淡入淡出 mix"),
-            ("使用官方回传", "官方回传 回传 听歌记录 第三方音源")
+            ("自动混音", "智能衔接 淡入淡出 mix")
         ]
         case .sources: return [
             ("自定义音源", "脚本 导入"),
@@ -616,7 +615,6 @@ struct SettingsView: View {
     }
 
     private var matchesPlaybackSourceRow: Bool { matchesSearch("播放来源", "音源模式", "账号切换", "自动", "自定义") }
-    private var matchesOfficialReportRow: Bool { matchesSearch("官方回传", "回传", "听歌记录", "第三方音源") }
     private var matchesQualityRows: Bool { matchesSearch("音质", "Wi-Fi 音质", "移动数据音质", "下载音质", "无损", "Hi-Res") }
     private var matchesSoundEffectsRow: Bool { matchesSearch("音效", "均衡器", "EQ") }
     private var matchesSleepTimerRow: Bool { matchesSearch("睡眠定时", "定时关闭") }
@@ -625,7 +623,7 @@ struct SettingsView: View {
     private var matchesAutoResumeRow: Bool { matchesSearch("自动续播", "主动暂停时不续播", "续播") }
     private var matchesPlaybackSection: Bool {
         matchesSearch("播放与音效", "播放") || matchesPlaybackSourceRow || matchesQualityRows
-            || matchesOfficialReportRow || matchesSoundEffectsRow || matchesSleepTimerRow || matchesAutoMixRow || matchesAutoResumeRow || matchesConcurrentPlaybackRow
+            || matchesSoundEffectsRow || matchesSleepTimerRow || matchesAutoMixRow || matchesAutoResumeRow || matchesConcurrentPlaybackRow
     }
 
     private var matchesCustomSourcesSection: Bool { matchesSearch("自定义音源", "音源", "脚本", "导入", "GitHub", "仓库", "令牌", "订阅") }
@@ -1323,13 +1321,6 @@ struct SettingsView: View {
                 }
             }
             .id("播放来源")
-            }
-            if matchesSearch("播放与音效", "播放") || matchesOfficialReportRow {
-                Toggle("使用官方回传", isOn: $settings.officialPlaybackReporting)
-                    .id("使用官方回传")
-                Text("使用第三方音源播放时，仍向该歌曲所属的官方平台回传听歌记录（最近播放、听歌排行）；需要登录对应平台账号。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
             if matchesSearch("播放与音效", "播放") || matchesQualityRows {
             let platforms = qualityPlatforms
@@ -2543,8 +2534,8 @@ private struct GitHubRepoSubscriptionSection: View {
                 }
             }
 
-            // 开启后每次更新都会先清空本机全部音源，再只按已启用的仓库重新导入。
-            Toggle("更新时清空并覆盖全部音源", isOn: Binding(
+            // 开启后每次更新都会整体替换本机全部音源；下载期间旧音源保持可用。
+            Toggle("更新时整体替换全部音源", isOn: Binding(
                 get: { store.forceReplaceOnRepoUpdate },
                 set: { store.forceReplaceOnRepoUpdate = $0 }
             ))
@@ -2605,7 +2596,7 @@ private struct GitHubRepoSubscriptionSection: View {
         } header: {
             Text("GitHub 音源仓库订阅")
         } footer: {
-            Text("输入一个公开的 GitHub 仓库链接进行订阅。订阅后只保存链接，不会立刻导入；点「立即更新音源」时才会把仓库里全部 .js 音源文件拉取并导入，之后每天启动时自动更新一次。默认使用匿名请求，GitHub 按出口 IP 每小时只允许 60 次，多人共用网络时很容易被限流；更新被限流时可以先切换网络节点重试，或者开启并使用访问令牌（按账号每小时 5000 次）。令牌只保存在本机钥匙串里。开启「更新时清空并覆盖全部音源」后，每次更新（含启动时的自动更新）会先删除本机全部音源（包括手动添加的），再只按已启用的仓库重新导入；只要有任一仓库取不到文件列表，本次就不会删除任何音源。")
+            Text("输入一个公开的 GitHub 仓库链接进行订阅。订阅后只保存链接，不会立刻导入；点「立即更新音源」时才会把仓库里全部 .js 音源文件拉取并导入，之后每天启动时自动更新一次。默认使用匿名请求，GitHub 按出口 IP 每小时只允许 60 次，多人共用网络时很容易被限流；更新被限流时可以先切换网络节点重试，或者开启并使用访问令牌（按账号每小时 5000 次）。令牌只保存在本机钥匙串里。开启「更新时整体替换全部音源」后，每次更新（含启动时的自动更新）会先把已启用仓库里的全部 .js 文件下载好，全部成功后再一次性替换本机全部音源（包括手动添加的）；更新期间原来的音源照常可用，任一仓库或文件取不到时不会改动本机音源。")
         }
     }
 
