@@ -370,6 +370,7 @@ final class SettingsManager: ObservableObject {
         static let localPlaylistsInLibraryMigrated = "settings.localPlaylistsInLibraryMigrated"
         static let showSearch = "settings.showSearch"
         static let searchAutoKeyboard = "settings.searchAutoKeyboard"
+        static let keepPlayerScreenOn = "settings.keepPlayerScreenOn"
         static let preferLocal = "settings.preferLocal"
         static let durationReportEnabled = "settings.durationReportEnabled"
         static let durationReportNetease = "settings.durationReportNetease"
@@ -382,12 +383,16 @@ final class SettingsManager: ObservableObject {
         static let force120Hz = "settings.force120Hz"
         #endif
         static let showLikedInCreated = "settings.showLikedInCreatedPlaylists"
-        static let searchOffMigrated = "settings.searchOffMigrated"
+        static let searchOnMigrated = "settings.searchOnMigratedV1"
         static let showLikedInCreatedMigrated = "settings.showLikedInCreatedMigrated"
         static let nowPlayingMode = "settings.nowPlayingMode"
         static let landscapeNowPlayingStyle = "settings.landscapeNowPlayingStyle"
         static let motionCoverEnabled = "player.motionCoverEnabled"
+        static let miniPlayerProgressEnabled = "player.miniPlayerProgressEnabled"
+        static let miniPlayerTrackButtonsEnabled = "player.miniPlayerTrackButtonsEnabled"
+        static let miniPlayerLyricsEnabled = "player.miniPlayerLyricsEnabled"
         static let motionCoverAndSystemLyricsDefaultOnMigrated = "settings.motionCoverAndSystemLyricsDefaultOnMigrated"
+        static let chorusRegionAndControlBarDefaultsMigrated = "settings.chorusRegionAndControlBarDefaultsMigrated"
         static let lockScreenArtworkEnabled = "player.lockScreenArtworkEnabled"
         #if os(iOS)
         static let systemPlayerLyricsEnabled = "player.systemPlayerLyricsEnabled"
@@ -611,6 +616,10 @@ final class SettingsManager: ObservableObject {
         didSet { UserDefaults.standard.set(searchAutoKeyboard, forKey: Keys.searchAutoKeyboard) }
     }
 
+    @Published var keepPlayerScreenOn: Bool {
+        didSet { UserDefaults.standard.set(keepPlayerScreenOn, forKey: Keys.keepPlayerScreenOn) }
+    }
+
     #if os(iOS)
     /// 强制 120 帧（ProMotion 设备前台锁高刷，默认关闭；后台/锁屏自动暂停不耗电）。
     @Published var force120Hz: Bool {
@@ -622,10 +631,29 @@ final class SettingsManager: ObservableObject {
     #endif
 
     /// 仅在用户主动点击搜索按钮或切换到底栏「搜索」板块时递增，避免冷启动或返回页面时误弹出键盘。
-    @Published var searchFocusRequestID: Int = 0
+    @Published private(set) var searchFocusRequestID: Int = 0
+    private var consumedSearchFocusID = 0
+    private var searchFocusDeadline: TimeInterval = 0
+
+    // 请求属于这次点击，横竖屏重建搜索栏时不能再次消费。
+    func consumeSearchFocusRequest() -> Int? {
+        guard searchAutoKeyboard, searchFocusRequestID != consumedSearchFocusID,
+              ProcessInfo.processInfo.systemUptime <= searchFocusDeadline else { return nil }
+        consumedSearchFocusID = searchFocusRequestID
+        return consumedSearchFocusID
+    }
+
+    func cancelPendingSearchFocus() {
+        searchFocusDeadline = 0
+    }
+
+    func isCurrentSearchFocus(_ id: Int) -> Bool {
+        id == searchFocusRequestID && searchAutoKeyboard && ProcessInfo.processInfo.systemUptime <= searchFocusDeadline
+    }
 
     func requestSearchKeyboardFocus() {
         guard searchAutoKeyboard else { return }
+        searchFocusDeadline = ProcessInfo.processInfo.systemUptime + 1
         searchFocusRequestID &+= 1
     }
 
@@ -783,6 +811,18 @@ final class SettingsManager: ObservableObject {
 
     @Published var motionCoverEnabled: Bool {
         didSet { UserDefaults.standard.set(motionCoverEnabled, forKey: Keys.motionCoverEnabled) }
+    }
+
+    @Published var miniPlayerProgressEnabled: Bool {
+        didSet { UserDefaults.standard.set(miniPlayerProgressEnabled, forKey: Keys.miniPlayerProgressEnabled) }
+    }
+
+    @Published var miniPlayerTrackButtonsEnabled: Bool {
+        didSet { UserDefaults.standard.set(miniPlayerTrackButtonsEnabled, forKey: Keys.miniPlayerTrackButtonsEnabled) }
+    }
+
+    @Published var miniPlayerLyricsEnabled: Bool {
+        didSet { UserDefaults.standard.set(miniPlayerLyricsEnabled, forKey: Keys.miniPlayerLyricsEnabled) }
     }
 
     /// iOS 26+ 锁屏全屏封面：用本机生成的 3:4 静态封面视频作为动态插图。
@@ -1022,7 +1062,7 @@ final class SettingsManager: ObservableObject {
     private static let accountSectionsKey = "settings.accountSections.v1"
     private static let lastActiveSectionAccountKey = "settings.lastActiveSectionAccountKey.v1"
     private static let sectionUserDefaultsKeys: [String] = [
-        "tabOrder", "startTab", "bottomBarLyrics", "safariTabBar", "verticalTabBar", "lyricBarAlignment",
+        "tabOrder", "startTab", "bottomBarLyrics", "safariTabBar", "verticalTabBar", "solidTabBar", "lyricBarAlignment",
         "tabBarShowsLabels", "librarySearchButton",
         "libraryOrder", "libraryShowsCreatedPlaylists", "libraryShowsCollectedPlaylists",
         "libraryShowsLiked", "libraryShowsLocalPlaylists", "libraryShowsDaily", "libraryShowsRecents", "libraryShowsRank",
@@ -1128,8 +1168,9 @@ final class SettingsManager: ObservableObject {
         if let v = snap["showMainWindowAmbientBackground"] as? Bool { showMainWindowAmbientBackground = v }
         if let v = snap["mainWindowAmbientBackgroundIntensity"] as? Double { mainWindowAmbientBackgroundIntensity = v }
         if let raw = snap["soundEffectPreset"] as? String, let v = SoundEffectPreset(rawValue: raw) { soundEffectPreset = v }
-        // Snapshots from before the vertical dock must not inherit it from another account.
+        // Snapshots from before the vertical/solid dock must not inherit them from another account.
         if snap["verticalTabBar"] == nil { defaults.set(false, forKey: "verticalTabBar") }
+        if snap["solidTabBar"] == nil { defaults.set(false, forKey: "solidTabBar") }
         for key in Self.sectionUserDefaultsKeys {
             if let value = snap[key] {
                 defaults.set(value, forKey: key)
@@ -1142,7 +1183,7 @@ final class SettingsManager: ObservableObject {
             "showHome": true,
             "showExplore": true,
             "showFM": true,
-            "showSearch": false,
+            "showSearch": true,
             "showLibrary": true,
             "showLikedInCreated": false,
             "tabOrder": "home,explore,fm,search,library",
@@ -1286,15 +1327,23 @@ final class SettingsManager: ObservableObject {
         showFM = vFM
         showLibrary = vLibrary
         showExplore = vExplore
-        // 搜索板块默认关闭：老版本默认是开且从未写过这个键，迁移一次；
-        // 用户此前手动开过的（键已存在）保持不动。
-        if defaults.object(forKey: Keys.searchOffMigrated) == nil {
-            defaults.set(false, forKey: Keys.showSearch)
-            defaults.set(true, forKey: Keys.searchOffMigrated)
+        // 2026-12-29 用户指令：五个板块（含「搜索」）改为默认全开。
+        // 一次性迁移键 `settings.searchOnMigratedV1` 将历史默认关闭的旧安装及分账号快照切回开启；
+        // 之后用户手动关闭搜索不再覆盖。如需回滚，删除该迁移键或改回默认 false。
+        if defaults.object(forKey: Keys.searchOnMigrated) == nil {
+            defaults.set(true, forKey: Keys.showSearch)
+            if var all = defaults.dictionary(forKey: Self.accountSectionsKey) as? [String: [String: Any]] {
+                for key in all.keys {
+                    all[key]?["showSearch"] = true
+                }
+                defaults.set(all, forKey: Self.accountSectionsKey)
+            }
+            defaults.set(true, forKey: Keys.searchOnMigrated)
         }
-        let vSearch = defaults.object(forKey: Keys.showSearch) as? Bool ?? false
+        let vSearch = defaults.object(forKey: Keys.showSearch) as? Bool ?? true
         showSearch = vSearch
         searchAutoKeyboard = defaults.object(forKey: Keys.searchAutoKeyboard) as? Bool ?? false
+        keepPlayerScreenOn = defaults.bool(forKey: Keys.keepPlayerScreenOn)
         preferLocal = defaults.bool(forKey: Keys.preferLocal)
         // 上报改为主动开启。仅迁移从未手动设置的安装，回滚时只撤销未手选的默认值。
         let reportMigration = "settings.durationReportOptInV1"
@@ -1496,14 +1545,25 @@ final class SettingsManager: ObservableObject {
             #endif
             defaults.set(true, forKey: Keys.motionCoverAndSystemLyricsDefaultOnMigrated)
         }
+        // 用户要求：副歌定位默认开启「区域」，播放控制条进度条美化默认关闭、切歌按钮默认开启；老安装一次性迁移，用户后续仍可在设置中修改。
+        // 回滚：移除 Keys.chorusRegionAndControlBarDefaultsMigrated 并将 chorusDisplayMode 默认值恢复为 .marker。
+        if defaults.object(forKey: Keys.chorusRegionAndControlBarDefaultsMigrated) == nil {
+            defaults.set(ChorusDisplayMode.region.rawValue, forKey: Keys.chorusDisplayMode)
+            defaults.set(false, forKey: Keys.miniPlayerProgressEnabled)
+            defaults.set(true, forKey: Keys.miniPlayerTrackButtonsEnabled)
+            defaults.set(true, forKey: Keys.chorusRegionAndControlBarDefaultsMigrated)
+        }
         motionCoverEnabled = defaults.object(forKey: Keys.motionCoverEnabled) as? Bool ?? true
+        miniPlayerProgressEnabled = defaults.object(forKey: Keys.miniPlayerProgressEnabled) as? Bool ?? false
+        miniPlayerTrackButtonsEnabled = defaults.object(forKey: Keys.miniPlayerTrackButtonsEnabled) as? Bool ?? true
+        miniPlayerLyricsEnabled = defaults.object(forKey: Keys.miniPlayerLyricsEnabled) as? Bool ?? false
         lockScreenArtworkEnabled = defaults.object(forKey: Keys.lockScreenArtworkEnabled) as? Bool ?? false
         #if os(iOS)
         systemPlayerLyricsEnabled = defaults.object(forKey: Keys.systemPlayerLyricsEnabled) as? Bool ?? true
         #endif
         appleMusicPlayerEnabled = defaults.object(forKey: Keys.appleMusicPlayerEnabled) as? Bool ?? false
         chorusDisplayMode = defaults.string(forKey: Keys.chorusDisplayMode)
-            .flatMap(ChorusDisplayMode.init(rawValue:)) ?? .marker
+            .flatMap(ChorusDisplayMode.init(rawValue:)) ?? .region
         playerBottomActions = PlayerBottomAction.normalize(defaults.stringArray(forKey: Keys.playerBottomActions) ?? [])
         playerBottomLiquidButtons = defaults.object(forKey: Keys.playerBottomLiquidButtons) as? Bool ?? true
         lyricsScale = min(

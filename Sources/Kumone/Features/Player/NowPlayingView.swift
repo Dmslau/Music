@@ -486,7 +486,12 @@ struct NowPlayingView: View {
             }
             .frame(maxWidth: .infinity)
 
-            if player.isFMMode {
+            #if os(iOS)
+            let showFavoriteLeft = player.isFMMode || player.isStyleRadioMode
+            #else
+            let showFavoriteLeft = player.isFMMode
+            #endif
+            if showFavoriteLeft {
                 Group {
                     if let track = player.currentTrack {
                         let liked = account.isLiked(track)
@@ -1382,7 +1387,12 @@ struct NowPlayingView: View {
             }
             .frame(maxWidth: .infinity)
 
-            if player.isFMMode {
+            #if os(iOS)
+            let showFavoriteLeft = player.isFMMode || player.isStyleRadioMode
+            #else
+            let showFavoriteLeft = player.isFMMode
+            #endif
+            if showFavoriteLeft {
                 Group {
                     if let track = player.currentTrack {
                         let liked = account.isLiked(track)
@@ -1941,6 +1951,7 @@ private struct IOSImmersiveLyricsColumn: View {
                     alignment: settings.lyricsAlignment.nsTextAlignment,
                     flow: flow
                 )
+                .background { if isActive { ActiveLyricPosition(lineID: line.id) } }
 
                 if settings.showLyricsTranslation, let translation = line.translation {
                     Text(translation)
@@ -2469,7 +2480,7 @@ private struct CompactTransportControls: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            if player.isFMMode {
+            if player.isFMMode || player.isStyleRadioMode {
                 if let track = player.currentTrack {
                     let liked = account.isLiked(track)
                     FavoriteAccountButton(track: track) {
@@ -3293,6 +3304,7 @@ private struct IOSMinimalLyricsColumn: View {
                     alignment: settings.lyricsAlignment.nsTextAlignment,
                     flow: flow
                 )
+                .background { if isActive { ActiveLyricPosition(lineID: line.id) } }
                     .fixedSize(horizontal: false, vertical: true)
                     .scaleEffect(isActive ? 1.02 : 16.0 / 17.0, anchor: settings.lyricsAlignment.scaleAnchor)
 
@@ -3611,7 +3623,7 @@ private struct MinimalTransportControls: View {
             .accessibilityIdentifier("immersivePlaylistButton")
                 .frame(maxWidth: .infinity)
 
-            if player.isFMMode {
+            if player.isFMMode || player.isStyleRadioMode {
                 if let track = player.currentTrack {
                     let liked = account.isLiked(track)
                     FavoriteAccountButton(track: track) {

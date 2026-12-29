@@ -90,6 +90,12 @@ public class PlaybackService extends Service {
         if (next == null || selected == next) return;
         CarBrowserService browser = selected.carBrowser;
         selected.carBrowser = null;
+        if (browser != null) {
+            selected.session.setQueue(null);
+            selected.carQueue = null;
+            next.carQueue = null;
+            next.carRevision = selected.carRevision;
+        }
         selected = next;
         getSharedPreferences("dualPlayback",MODE_PRIVATE).edit().putInt("focus",next.slot).apply();
         selected.carBrowser = browser;
@@ -296,9 +302,43 @@ public class PlaybackService extends Service {
     // 包含当前遍。0 为普通无限单曲循环；有限循环只属于这首歌。
     volatile int repeatPassesLeft;
 
+    // 播放、预加载和封面共用一份顺序，原队列下标保持不变，关闭随机即可恢复。
+    private JSONArray shuffleSource;
+    private JSONArray shuffleOrder = new JSONArray();
+
+    private synchronized JSONArray playbackOrder() {
+        JSONArray source = queue;
+        int size = source.length();
+        if (radio != null || !"shuffle".equals(mode) || size < 2) {
+            shuffleSource = null;
+            if (shuffleOrder.length() > 0) shuffleOrder = new JSONArray();
+        } else if (source != shuffleSource || size != shuffleOrder.length()) {
+            int first = Math.max(0, Math.min(index, size - 1));
+            java.util.ArrayList<Integer> rest = new java.util.ArrayList<>(size - 1);
+            for (int i = 0; i < size; i++) if (i != first) rest.add(i);
+            java.util.Collections.shuffle(rest, RANDOM);
+            JSONArray order = new JSONArray().put(first);
+            for (int i : rest) order.put(i);
+            shuffleOrder = order;
+            shuffleSource = source;
+        }
+        return shuffleOrder;
+    }
+
+    private int queueStep(int from, int delta) {
+        JSONArray order = playbackOrder();
+        int n = order.length();
+        for (int i = 0; i < n; i++) {
+            if (order.optInt(i) == from) return order.optInt((i + delta + n) % n);
+        }
+        int count = Math.max(1, queue.length());
+        return (from + delta + count) % count;
+    }
+
     void setQueueMode(String selected, long passes) {
         cancelMix();
         mode = selected;
+        playbackOrder();
         repeatPassesLeft = "single".equals(mode) ? (int)Math.max(0, Math.min(Integer.MAX_VALUE, passes)) : 0;
         retryMix = 0;
     }
@@ -539,15 +579,96 @@ public class PlaybackService extends Service {
             @Override public void onPlayFromMediaId(String id, Bundle extras) {
                 if (carBrowser != null) carBrowser.select(id);
             }
+            @Override public void onCustomAction(String action, Bundle extras) {
+                if (carBrowser == null || host.selected != Engine.this) return;
+                if (CAR_LIKE.equals(action)) carBrowser.toggleFavorite(queue.optJSONObject(index));
+                if (CAR_MODE.equals(action) && radio == null) {
+                    setQueueMode("list".equals(mode) ? "single" : "single".equals(mode) ? "shuffle" : "list", 0);
+                    persist();
+                    changed();
+                }
+            }
+            @Override public void onSkipToQueueItem(long id) {
+                if (carBrowser == null || host.selected != Engine.this || carQueue != queue
+                        || carCount != queue.length() || (id >>> 32) != carRevision) return;
+                int target = (int)id;
+                if (radio != null) {
+                    if (target <= 0 || target > radio.buffer.inserted.size() || target >= carSongs.size()
+                            || carSongs.get(target) != radio.buffer.inserted.get(target - 1)) return;
+                    radio.buffer.inserted.subList(0, target - 1).clear();
+                    nextRadio(false);
+                } else if (target >= 0 && target < queue.length()) {
+                    if (target == index) { if (!isPlaying()) resume(); return; }
+                    finishCountedRepeat();
+                    index = target;
+                    load();
+                }
+            }
             @Override public void onPause() { pause(); }
             @Override public void onSkipToNext() { next(1, false); }
-            @Override public void onSkipToPrevious() { if (radio != null) nextRadio(true); else next(-1, false); }
+            @Override public void onSkipToPrevious() { if (radio != null && radio.style == null) nextRadio(true); else next(-1, false); }
             @Override public void onSeekTo(long pos) { seek(pos); }
             @Override public void onStop() { pause(); if (!host.anyPlaying()) host.stopForeground(STOP_FOREGROUND_REMOVE); }
         }, handler);
     }
 
     CarBrowserService carBrowser;
+    private static final String CAR_LIKE = "com.antunes.app.car.LIKE";
+    private static final String CAR_MODE = "com.antunes.app.car.MODE";
+    private JSONArray carQueue, carOrder;
+    private int carCount;
+    private long carRevision;
+    private final List<JSONObject> carSongs = new ArrayList<>();
+
+    // 系统播放列表使用原队列下标，切换队列后旧车机页面的点击失效。
+    private void publishCarQueue(PlaybackState.Builder state, JSONObject currentSong) {
+        if (carBrowser == null || currentSong == null) {
+            if (carQueue != null) {
+                session.setQueue(null);
+                carQueue = carOrder = null;
+                carSongs.clear();
+            }
+            return;
+        }
+        JSONArray order = playbackOrder();
+        boolean rebuild = carQueue != queue || carOrder != order || carCount != queue.length();
+        if (!rebuild && radio != null) {
+            rebuild = carSongs.size() != 1 + radio.buffer.inserted.size()
+                || !carSongs.subList(1, carSongs.size()).equals(radio.buffer.inserted);
+        }
+        if (rebuild) {
+            carQueue = queue;
+            carOrder = order;
+            carCount = queue.length();
+            carRevision++;
+            carSongs.clear();
+            if (radio != null) {
+                carSongs.add(currentSong);
+                carSongs.addAll(radio.buffer.inserted);
+            }
+            List<MediaSession.QueueItem> rows = new ArrayList<>();
+            int total = radio == null ? carCount : carSongs.size();
+            for (int i = 0; i < total; i++) {
+                int n = order.optInt(i, i);
+                JSONObject song = radio == null ? queue.optJSONObject(n) : carSongs.get(n);
+                if (song == null) continue;
+                MediaDescription description = new MediaDescription.Builder()
+                    .setMediaId(song.optString("platform") + ":" + song.optString("id"))
+                    .setTitle(song.optString("name")).setSubtitle(song.optString("artist")).build();
+                rows.add(new MediaSession.QueueItem(description, (carRevision << 32) | n));
+            }
+            session.setQueueTitle("播放列表");
+            session.setQueue(rows);
+        }
+        state.setActiveQueueItemId((carRevision << 32) | index);
+        boolean liked = carBrowser.isFavorite(currentSong);
+        state.addCustomAction(CAR_LIKE, liked ? "取消收藏" : "收藏", liked ? R.drawable.ic_auto_liked : R.drawable.ic_auto_heart);
+        if (radio == null) {
+            boolean single = "single".equals(mode), shuffle = "shuffle".equals(mode);
+            state.addCustomAction(CAR_MODE, single ? "单曲循环" : shuffle ? "随机播放" : "列表循环",
+                single ? R.drawable.ic_auto_single : shuffle ? R.drawable.ic_auto_shuffle : R.drawable.ic_auto_loop);
+        }
+    }
 
     /** 队列优先从 MainActivity 落盘的文件读取（避免 Intent 触发 Binder 大小限制），兼容旧的 queue extra。 */
     private String queueExtra(Intent intent) {
@@ -599,7 +720,7 @@ public class PlaybackService extends Service {
                     nextRadio(false);
                 }
             } else if ("radioTrash".equals(action)) {
-                if (radio != null) nextRadio(true);
+                if (radio != null && radio.style == null) nextRadio(true);
             } else if ("queue".equals(action)) {
                 radio = null;
                 radioWaiting = false;
@@ -701,7 +822,6 @@ public class PlaybackService extends Service {
     private CustomAudioFiles.Lease customPlaybackFile;
 
     private OfflineDownload.Entry downloaded(JSONObject track, String owner) {
-        if ("guest".equals(owner)) return null;
         String platform = PlaybackSources.originalPlatform(track);
         String id = ""+track.optLong("id");
         return OfflineDownload.read(this, OfflineDownload.directory(this, owner), "netease".equals(platform) ? id : platform+"_"+id, owner);
@@ -1674,7 +1794,11 @@ public class PlaybackService extends Service {
     void next(int direction, boolean ended) {
         if(ended&&direction>0&&promoteMix())return;
         cancelMix();
-        if (radio != null) { nextRadio(direction < 0); return; }
+        if (radio != null) {
+            if (direction < 0 && radio.style != null) { seek(0); return; }
+            nextRadio(direction < 0);
+            return;
+        }
         if(queue.length()==0)return;
         if (ended && repeatsCurrentPass()) {
             if (repeatPassesLeft > 1) repeatPassesLeft--;
@@ -1684,8 +1808,7 @@ public class PlaybackService extends Service {
             return;
         }
         finishCountedRepeat();
-        if("shuffle".equals(mode)&&direction>0&&queue.length()>1) index=(index+1+RANDOM.nextInt(queue.length()-1))%queue.length();
-        else index=(index+direction+queue.length())%queue.length();
+        index = queueStep(index, direction);
         load();
     }
 
@@ -1864,6 +1987,9 @@ public class PlaybackService extends Service {
     JSONObject phoneState() {
         JSONObject state = state();
         try {
+            state.put("carConnected", carBrowser != null);
+            if (carBrowser != null) state.put("carFavorite", carBrowser.favoriteChange);
+            state.put("shuffleOrder", playbackOrder());
             state.put("deck",slot).put("dual",host.dual).put("mainDeck",host.mainSlot)
                 .put("level",level).put("deckPlaying",wantsPlay()).put("live",true);
             if (host.dual) {
@@ -1886,10 +2012,11 @@ public class PlaybackService extends Service {
             visible = new JSONArray().put(queue.optJSONObject(index));
             for (JSONObject item : station.buffer.inserted) visible.put(item);
         }
+        boolean isStyleRadio = station != null && station.style != null;
+        boolean isPersonalFM = station != null && station.style == null;
         try { s.put("queue",visible).put("index",index).put("radioInserted",station != null && station.buffer.playingInsertion())
-            .put("fm",radio != null).put("liveRadio",radio != null)
-            .put("styleSeedName",station == null || station.style == null ? "" : station.style.title)
-            .put("radioPlatform",radio == null ? "" : radio.platform).put("radioScene",radio == null ? "" : radio.sceneMode)
+            .put("fm",isPersonalFM).put("liveRadio",isPersonalFM).put("styleRadio",isStyleRadio)
+            .put("radioPlatform",isPersonalFM ? radio.platform : "").put("radioScene",isPersonalFM ? radio.sceneMode : "")
             .put("playing",isPlaying()).put("loading",loading).put("error",error).put("mode",mode).put("repeatPassesLeft",repeatPassesLeft).put("sleepAt",sleepAt).put("position",currentPositionMs()).put("duration",currentDurationMs()).put("quality",servedQuality).put("platform",servedPlatform).put("sourcePlatform",servedSourcePlatform).put("borrowed",borrowedPlatform).put("local",playedLocal); } catch(Exception ignored){}
         return s;
     }
@@ -1908,7 +2035,11 @@ public class PlaybackService extends Service {
 
     void changed() {
         sendBroadcast(new Intent(EVENT).setPackage(getPackageName()));
-        if (carBrowser != null) carBrowser.queueChanged();
+        if (carBrowser != null) {
+            carBrowser.queueChanged();
+            if (Looper.myLooper() == handler.getLooper()) updateSession();
+            else handler.post(this::updateSession);
+        }
     }
 
     final Runnable tick=new Runnable(){
@@ -2093,13 +2224,15 @@ public class PlaybackService extends Service {
             String coverUrl=extractCoverUrl(t);
             String albumName=extractAlbumName(t);
             Bitmap art=currentTrackArtwork(t);
-            String metaKey=mediaId+"|"+t.optString("name")+"|"+t.optString("artist")+"|"+albumName+"|"+dur+"|"+(art!=null?"1":"0")+"|"+coverUrl;
+            String lyric = carBrowser == null ? "" : carBrowser.lyricTitle(t, currentPositionMs());
+            String metaKey=lyric+"|"+mediaId+"|"+t.optString("name")+"|"+t.optString("artist")+"|"+albumName+"|"+dur+"|"+(art!=null?"1":"0")+"|"+coverUrl;
             if(!metaKey.equals(lastMetadataKey)){
                 lastMetadataKey=metaKey;
                 MediaMetadata.Builder meta=new MediaMetadata.Builder()
                     .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, mediaId)
-                    .putString(MediaMetadata.METADATA_KEY_TITLE,t.optString("name"))
-                    .putString(MediaMetadata.METADATA_KEY_ARTIST,t.optString("artist"))
+                    .putString(MediaMetadata.METADATA_KEY_TITLE,lyric.isEmpty() ? t.optString("name") : lyric)
+                    .putString(MediaMetadata.METADATA_KEY_ARTIST,lyric.isEmpty() ? t.optString("artist")
+                        : t.optString("name") + " — " + t.optString("artist"))
                     .putLong(MediaMetadata.METADATA_KEY_DURATION,dur);
                 if(!albumName.isEmpty())meta.putString(MediaMetadata.METADATA_KEY_ALBUM,albumName);
                 if(art!=null){
@@ -2120,7 +2253,10 @@ public class PlaybackService extends Service {
         }
         boolean playing=isPlaying();
         long position=Math.max(0L,currentPositionMs());
-        session.setPlaybackState(new PlaybackState.Builder().setActions(actions)
+        if (carBrowser != null && t != null) actions |= PlaybackState.ACTION_SKIP_TO_QUEUE_ITEM;
+        PlaybackState.Builder stateBuilder = new PlaybackState.Builder().setActions(actions);
+        publishCarQueue(stateBuilder, t);
+        session.setPlaybackState(stateBuilder
             .setState(playing?PlaybackState.STATE_PLAYING:PlaybackState.STATE_PAUSED,
                 position,playing?1f:0f,SystemClock.elapsedRealtime()).build());
         // Controllers querying a newly active session must see metadata and actions together.
@@ -2142,8 +2278,8 @@ public class PlaybackService extends Service {
             .setOngoing(playing)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPlayer)
-            .addAction(mediaAction(R.drawable.ic_media_previous, radio == null ? "上一首" : "不喜欢，换一首",
-                radio == null ? "previous" : "radioTrash", 1))
+            .addAction(mediaAction(R.drawable.ic_media_previous, (radio != null && radio.style == null) ? "不喜欢，换一首" : "上一首",
+                (radio != null && radio.style == null) ? "radioTrash" : "previous", 1))
             .addAction(mediaAction(playing ? R.drawable.ic_media_pause : R.drawable.ic_media_play,
                 playing ? "暂停" : "播放", "toggle", 2))
             .addAction(mediaAction(R.drawable.ic_media_next, "下一首", "next", 3))
@@ -2653,12 +2789,7 @@ public class PlaybackService extends Service {
                 song=station.buffer.peek(skipped==null?0:1);
                 return;
             }
-            if("shuffle".equals(order)){
-                int choices=count-(skipped==null?1:2);
-                int step=choices>0?1+RANDOM.nextInt(choices):0;
-                if(skipped!=null&&step>=(skippedIndex-from+count)%count)step++;
-                to=(from+step)%count;
-            }else to=(from+(skipped==null?1:2))%count;
+            to = queueStep(from, skipped == null ? 1 : 2);
             song=to==from?null:queue.optJSONObject(to);
         }
         boolean valid(){

@@ -88,8 +88,8 @@ Antunes 是一个**聚合音乐客户端**：五个平台的曲库收进同一�
       <sub>仅板块底栏</sub>
     </td>
     <td align="center" valign="top" width="50%">
-      <a href="docs/screenshots/02-bottom-miniplayer-lyrics.jpg"><img src="docs/screenshots/02-bottom-miniplayer-lyrics.jpg" width="360" alt="歌词底栏"></a><br>
-      <sub>歌词底栏</sub>
+      <a href="docs/screenshots/47-solid-bottom-bar.jpg"><img src="docs/screenshots/47-solid-bottom-bar.jpg" width="360" alt="实体底栏"></a><br>
+      <sub>实体底栏</sub>
     </td>
   </tr>
   <tr>
@@ -116,6 +116,12 @@ Antunes 是一个**聚合音乐客户端**：五个平台的曲库收进同一�
     <td colspan="2" align="center" valign="top">
       <a href="docs/screenshots/35-dual-player-dock.jpg"><img src="docs/screenshots/35-dual-player-dock.jpg" width="620" alt="双播放器底栏 · 主副播放器独立控制"></a><br>
       <sub>双播放器底栏 · 主副播放器独立控制</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center" valign="top">
+      <a href="docs/screenshots/02-bottom-miniplayer-lyrics.jpg"><img src="docs/screenshots/02-bottom-miniplayer-lyrics.jpg" width="620" alt="歌词底栏"></a><br>
+      <sub>歌词底栏</sub>
     </td>
   </tr>
 </table>
@@ -314,17 +320,23 @@ Antunes 是一个**聚合音乐客户端**：五个平台的曲库收进同一�
 
 <table>
   <tr>
-    <td align="center" valign="top" width="33%">
+    <td align="center" valign="top" width="50%">
       <a href="docs/screenshots/35-style-custom-frosted-glass.jpg"><img src="docs/screenshots/35-style-custom-frosted-glass.jpg" width="240" alt="自建磨砂玻璃界面风格"></a><br>
       <sub>自建磨砂玻璃 · 可调透明度与背景</sub>
     </td>
-    <td align="center" valign="top" width="33%">
+    <td align="center" valign="top" width="50%">
       <a href="docs/screenshots/36-style-native-liquid-glass.jpg"><img src="docs/screenshots/36-style-native-liquid-glass.jpg" width="240" alt="全界面原生满血液态玻璃界面风格"></a><br>
       <sub>原生满血液态玻璃 · 背景可改，横竖屏分别设置</sub>
     </td>
-    <td align="center" valign="top" width="33%">
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="50%">
       <a href="docs/screenshots/37-style-default-solid-color.jpg"><img src="docs/screenshots/37-style-default-solid-color.jpg" width="240" alt="默认纯色界面风格"></a><br>
       <sub>默认纯色</sub>
+    </td>
+    <td align="center" valign="top" width="50%" colspan="3">
+      <a href="docs/screenshots/48-large-image-mode.jpg"><img src="docs/screenshots/48-large-image-mode.jpg" width="240" alt="大图模式"></a><br>
+      <sub>大图模式</sub>
     </td>
   </tr>
 </table>
@@ -386,14 +398,14 @@ Android 和 iOS 启动时查询本仓库最新正式 Release。仅发现更高�
 - Android 由系统安装器确认覆盖安装。iOS 可下载 IPA 后分享给签名工具，也可直接将远程链接交给 TrollStore。应用内下载会核对文件长度及可用的 SHA-256 摘要，交给 TrollStore 的链接由它自行下载。
 - iOS 侧载使用同一个 IPA。普通证书重签时，请让签名工具按描述文件匹配权限，保留未授权的 CarPlay 权限可能导致安装失败。TrollStore 安装后也以系统实际授予的权限为准。可在「设置 → 播放器 → CarPlay」查看状态。
 
-## 本分支：5.4
+## 本分支：5.6
 
-Antunes 5.4 发布分支，也是仓库默认分支。分支里放两样东西：
+Antunes 5.6 发布分支，也是仓库默认分支。分支里放两样东西：
 
 - **源码**：`Sources/`（iOS 与共享逻辑，Swift）、`android/`（Android 壳与同一份 `app.js` / `app.css` 界面）、`ios/`（Xcode 工程与配置）、`Scripts/package.sh`（一条命令出双端安装包）。按本文件「构建」一节即可重新出包。
-- **安装包**：`dist/Antunes-5.4.ipa`（iOS，构建号 71）、`dist/Antunes-5.4.apk`（Android，versionCode 54），与 Release 附件一致。
+- **安装包**：`dist/Antunes-5.6.ipa`（iOS，构建号 73）、`dist/Antunes-5.6.apk`（Android，versionCode 56），与 Release 附件一致。
 
-本版本聚焦播放真实性、跨平台体验与稳定性：双端新增实验性四平台官方听歌时长上报、音源媒体时长双层过滤、相似风格漫游与本地优先播放，优化歌单详情页工具栏吸顶、iOS 26 Safari 底栏歌词、iOS 外接音频采样率适配以及歌单列表与封面加载性能；修复 iOS 16 设置页顶部闪烁、自定义音源探测与本地回退、QQ 音乐歌词来源缺少翻译，以及 iOS 16–18 播放页操作列表二级菜单无法展开。完整的新增、优化与修复说明见 [Release 5.4](https://github.com/Anyu1014/Antunes/releases/tag/5.4)。
+本版本聚焦播放器外观、车载体验与听歌时长上报：双端新增实体底栏和大图主页，补齐汽水音乐听歌时长同步；iOS 支持 CarPlay 滚动歌词与 QQ 音乐逐字歌词补全，Android 补全 Android Auto 播控图标，并优化板块默认配置、歌词切换锚定和横屏 Cover Flow 跟随播放。完整的新增与优化说明见 [Release 5.6](https://github.com/Anyu1014/Antunes/releases/tag/5.6)。
 
 ## 构建
 
@@ -435,6 +447,7 @@ Antunes 5.4 发布分支，也是仓库默认分支。分支里放两样东西�
   - **界面组织**：首页、精选、搜索、歌单、正在播放与歌词在同一套 SwiftUI 结构下跨 Mac / iPhone / iPad 的排布方式。
   - **歌词滚动**：Apple Music 风格播放器的歌词滚动交互参考 Coda 适配，详见 [ThirdPartyNotices/Coda-LICENSE](ThirdPartyNotices/Coda-LICENSE)。
   Coda 以 AGPL-3.0-or-later 发布，相关实现的使用以其许可证为前提。
+- **[AuqarX](https://github.com/AuqarX)** —— [coda-duration-tweak](https://github.com/AuqarX/coda-duration-tweak) 作者。本项目的听歌时长同步（网易云 / QQ 音乐 / 汽水音乐 / 酷狗音乐上报与断网补报）参考了该插件的思路。
 - **[lyswhut](https://github.com/lyswhut)** —— [LX Music（洛雪音乐）](https://github.com/lyswhut/lx-music-desktop) 作者。自定义音源脚本的 `lx` 宿主接口与事件协议遵循 LX Music 2.0 规范。
 - **node-qrcode**（Ryan Day、Soldair、Enrico La Monica）—— 二维码渲染，MIT License。
 
